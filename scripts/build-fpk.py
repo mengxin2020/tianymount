@@ -165,6 +165,13 @@ def build_fp_k(args: argparse.Namespace) -> Path:
         raise RuntimeError("manifest version mismatch")
     if "platform              = " + platform not in check_manifest:
         raise RuntimeError("manifest platform mismatch")
+    distributor = ""
+    for line in check_manifest.splitlines():
+        if line.startswith("distributor"):
+            distributor = line.split("=", 1)[1].strip()
+            break
+    if not distributor:
+        raise RuntimeError("manifest distributor is empty")
     with tarfile.open(fileobj=io.BytesIO(check_files["app.tgz"]), mode="r:gz") as tar:
         check_bin = tar.extractfile(binary_name).read()
     if elf_machine(check_bin) != info["machine"]:
