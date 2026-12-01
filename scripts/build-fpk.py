@@ -165,13 +165,14 @@ def build_fp_k(args: argparse.Namespace) -> Path:
         raise RuntimeError("manifest version mismatch")
     if "platform              = " + platform not in check_manifest:
         raise RuntimeError("manifest platform mismatch")
-    distributor = ""
+    manifest_values = {}
     for line in check_manifest.splitlines():
-        if line.startswith("distributor"):
-            distributor = line.split("=", 1)[1].strip()
-            break
-    if not distributor:
-        raise RuntimeError("manifest distributor is empty")
+        if "=" in line:
+            key, value = line.split("=", 1)
+            manifest_values[key.strip()] = value.strip()
+    for key in ("maintainer", "maintainer_url", "distributor", "distributor_url"):
+        if not manifest_values.get(key):
+            raise RuntimeError("manifest %s is empty" % key)
     with tarfile.open(fileobj=io.BytesIO(check_files["app.tgz"]), mode="r:gz") as tar:
         check_bin = tar.extractfile(binary_name).read()
     if elf_machine(check_bin) != info["machine"]:
