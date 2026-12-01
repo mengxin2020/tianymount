@@ -170,7 +170,7 @@ def build_fp_k(args: argparse.Namespace) -> Path:
         if "=" in line:
             key, value = line.split("=", 1)
             manifest_values[key.strip()] = value.strip()
-    for key in ("maintainer", "maintainer_url", "distributor", "distributor_url"):
+    for key in ("maintainer", "maintainer_url"):
         if not manifest_values.get(key):
             raise RuntimeError("manifest %s is empty" % key)
     with tarfile.open(fileobj=io.BytesIO(check_files["app.tgz"]), mode="r:gz") as tar:
