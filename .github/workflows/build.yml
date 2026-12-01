@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build x86 and ARM64 FPK
+        run: bash scripts/build.sh
+
+      - name: Upload FPK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tianymount-fpk
+          path: build/*.fpk
+          if-no-files-found: error

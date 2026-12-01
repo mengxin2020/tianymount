@@ -1,0 +1,294 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+	"github.com/tianyi-mount/tianyi-mount/internal/webadmin"
+	webdavfs "github.com/tianyi-mount/tianyi-mount/internal/webdav"
+)
+
+var version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+	switch cmd {
+	case "login":
+		loginCmd(args)
+	case "webdav":
+		webdavCmd(args)
+	case "fuse":
+		fuseCmd(args)
+	case "ls":
+		lsCmd(args)
+	case "version":
+		fmt.Println(version)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
+		usage()
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Println(`tianyi-mount - 天翼云盘挂载工具（WebDAV + FUSE，支持秒传）
+
+用法:
+  tianyi-mount login                          扫码登录（推荐）
+  tianyi-mount login -username X -password Y  账号密码登录
+  tianyi-mount webdav                         启动服务（8055 管理端 / 5255 WebDAV）
+  tianyi-mount fuse -mount /mnt/tianyi        挂载为本地目录（需 FUSE 权限）
+  tianyi-mount ls [path]                      列出目录内容
+
+通用环境变量:
+  TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）
+  TIANYI_TMPDIR    上传临时目录
+  TIANYI_USER      WebDAV 用户名
+  TIANYI_PASS      WebDAV 密码`)
+}
+
+func newClient() *cloud189.Client {
+	cfg, err := cloud189.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取配置失败:", err)
+		os.Exit(1)
+	}
+	c, err := cloud189.New(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "初始化失败:", err)
+		os.Exit(1)
+	}
+	return c
+}
+
+func loginCmd(args []string) {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	username := fs.String("username", "", "手机号/账号")
+	password := fs.String("password", "", "密码")
+	vcode := fs.String("vcode", "", "验证码")
+	_ = fs.Parse(args)
+
+	cfg, _ := cloud189.LoadConfig()
+	if *username != "" {
+		if *password == "" {
+			fmt.Fprintln(os.Stderr, "使用账号密码登录必须提供 -password")
+			os.Exit(1)
+		}
+		cfg.Username, cfg.Password = *username, *password
+		c, err := cloud189.New(cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := c.PasswordLogin(*username, *password, *vcode); err != nil {
+			fmt.Fprintln(os.Stderr, "登录失败:", err)
+			os.Exit(1)
+		}
+		fmt.Println("登录成功（账号密码）")
+		return
+	}
+
+	c, err := cloud189.New(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	// 如果已有有效 token，先尝试刷新
+	if err := c.RefreshSession(); err == nil && c.IsLoggedIn() {
+		fmt.Println("已登录，token 有效")
+		return
+	}
+	fmt.Println("请使用天翼云盘 App 扫描下面的二维码，并在手机上确认登录：")
+	onQR := func(content string) error {
+		// 终端二维码
+		qr, err := qrcode.New(content, qrcode.Medium)
+		if err != nil {
+			return err
+		}
+		fmt.Println(qr.ToString(false))
+		fmt.Println("二维码内容:", content)
+		// 同时保存为 PNG，方便在服务器上用其他工具扫码
+		pngPath := filepath.Join(os.TempDir(), "tianyi-qrcode.png")
+		if err := qrcode.WriteFile(content, qrcode.Medium, 512, pngPath); err == nil {
+			fmt.Println("二维码图片:", pngPath)
+		}
+		return nil
+	}
+	if err := c.QRLogin(onQR, 4*time.Minute); err != nil {
+		fmt.Fprintln(os.Stderr, "扫码登录失败:", err)
+		os.Exit(1)
+	}
+	fmt.Println("扫码登录成功，token 已保存到", cloud189.ConfigPath())
+}
+
+func webdavCmd(args []string) {
+	fs := flag.NewFlagSet("webdav", flag.ExitOnError)
+	addr := fs.String("addr", ":8055", "网页管理端监听地址")
+	davAddr := fs.String("dav-addr", ":5255", "WebDAV 监听地址")
+	user := fs.String("user", os.Getenv("TIANYI_USER"), "WebDAV 用户名（可选）")
+	pass := fs.String("pass", os.Getenv("TIANYI_PASS"), "WebDAV 密码（可选）")
+	_ = fs.Parse(args)
+
+	c := newClient()
+	// 命令行显式指定的凭据写入配置，之后以配置为准（网页端可随时修改）
+	if *user != "" || *pass != "" {
+		du, dp := c.WebDAVCredentials()
+		if *user == "" {
+			*user = du
+		}
+		if *pass == "" {
+			*pass = dp
+		}
+		if err := c.SetWebDAVCredentials(*user, *pass); err != nil {
+			fmt.Fprintln(os.Stderr, "保存 WebDAV 凭据失败:", err)
+		}
+	}
+
+	// WebDAV：个人云作为根，家庭云作为 /家庭云/ 虚拟目录。
+	// 家庭云客户端按需派生（共享登录态，独立 familyId 与缓存），失败时仅隐藏该虚拟目录。
+	var familyOnce sync.Once
+	var familyClient *cloud189.Client
+	familyProvider := func() *cloud189.Client {
+		familyOnce.Do(func() {
+			_, fid := c.SpaceConfig()
+			if fid == "" {
+				if families, err := c.FamilyList(); err == nil && len(families) > 0 {
+					fid = fmt.Sprint(families[0].FamilyID)
+				}
+			}
+			if fid != "" {
+				familyClient = c.ForSpace("family", fid)
+			}
+		})
+		return familyClient
+	}
+	fsys := webdavfs.NewMultiFileSystem(c, familyProvider)
+	initRoot, initReadOnly := c.FileSettings()
+	if initRoot != "" {
+		fsys.SetBase(initRoot)
+	}
+	fsys.SetReadOnly(initReadOnly)
+	lastRoot := initRoot
+	adminSrv := webadmin.New(c, version)
+	if p := os.Getenv("TIANYI_LOG"); p != "" {
+		adminSrv.SetLogFile(p)
+	}
+	fuseCtl := newFuseController(c)
+	adminSrv.SetFuse(fuseCtl)
+	adminSrv.SetRootChangeHook(func(root string, readOnly bool) {
+		fsys.SetBase(root)
+		fsys.SetReadOnly(readOnly)
+		// 只有根目录变化才需要重新挂载；只读开关实时生效
+		if root != lastRoot {
+			lastRoot = root
+			if err := fuseCtl.FuseApplyRoot(); err != nil {
+				fmt.Fprintln(os.Stderr, "FUSE 重新挂载失败:", err)
+			}
+		}
+	})
+	// 按配置自动挂载
+	if mp, allowOther, auto := c.FuseSettings(); auto && mp != "" {
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			if err := fuseCtl.FuseMount(mp, allowOther); err != nil {
+				fmt.Fprintln(os.Stderr, "FUSE 自动挂载失败:", err)
+			} else {
+				fmt.Println("FUSE 已自动挂载到", mp)
+			}
+		}()
+	}
+	davHandler := webdavfs.NewHandler(fsys, adminSrv.AuthWebDAV)
+	// WebDAV 可在网页端关闭，关闭后仅保留管理页面
+	gated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !c.WebDAVEnabled() {
+			http.Error(w, "WebDAV 服务已关闭，请在管理页面开启", http.StatusServiceUnavailable)
+			return
+		}
+		if c.FileReadOnly() && webdavWriteMethod(r.Method) {
+			http.Error(w, "目录为只读，已禁止写入", http.StatusForbidden)
+			return
+		}
+		davHandler.ServeHTTP(w, r)
+	})
+	// 8055：只提供网页管理端（/_admin），非 /_admin 一律 404；不做来源限制
+	adminHandler := adminSrv.Wrap(http.NotFoundHandler())
+	adminHTTP := &http.Server{Addr: *addr,
+		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second}
+
+	// 5255：只提供 WebDAV，管理页路径不可达
+	davHTTP := &http.Server{Addr: *davAddr, ReadHeaderTimeout: 30 * time.Second,
+		Handler: accessLog(logKindDAV, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/_admin") {
+				http.NotFound(w, r)
+				return
+			}
+			gated.ServeHTTP(w, r)
+		}))}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- adminHTTP.ListenAndServe() }()
+	go func() { errCh <- davHTTP.ListenAndServe() }()
+	fmt.Printf("WebDAV 服务: http://%s\n网页管理端: http://%s/_admin\n", *davAddr, *addr)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		fmt.Println("\n正在关闭服务...")
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			fmt.Fprintln(os.Stderr, "服务错误:", err)
+		}
+	}
+	shutdownCtx, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	_ = adminHTTP.Shutdown(shutdownCtx)
+	_ = davHTTP.Shutdown(shutdownCtx)
+}
+
+func lsCmd(args []string) {
+	p := ""
+	if len(args) > 0 {
+		p = strings.Trim(args[0], "/")
+	}
+	c := newClient()
+	objs, err := c.ListByPath(p)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "列出失败:", err)
+		os.Exit(1)
+	}
+	for _, o := range objs {
+		if o.IsDir() {
+			fmt.Printf("d  %s\n", o.GetName())
+		} else {
+			fmt.Printf("-  %10d  %s\n", o.GetSize(), o.GetName())
+		}
+	}
+}
+
+// webdavWriteMethod 判断会修改数据的 WebDAV 方法
+func webdavWriteMethod(m string) bool {
+	switch m {
+	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "POST":
+		return true
+	}
+	return false
+}

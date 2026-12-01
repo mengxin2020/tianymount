@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>天翼云挂载 · 登录</title>
+<style>
+:root{--bg:#f2f5fa;--card:#fff;--line:#e6ebf3;--text:#1a2333;--muted:#7a8798;--brand:#2563eb;--danger:#b42323}
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;
+  background:var(--bg);color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px 26px;width:100%;max-width:360px;box-shadow:0 10px 40px rgba(23,43,77,.08)}
+.logo{width:48px;height:48px;border-radius:14px;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,#2563eb,#0ea5e9);color:#fff;font-size:20px;font-weight:700;box-shadow:0 8px 20px rgba(37,99,235,.28)}
+h1{font-size:18px;text-align:center;margin:0 0 4px}
+.sub{font-size:12px;color:var(--muted);text-align:center;margin:0 0 22px}
+label{display:block;font-size:13px;color:#41506b;margin-bottom:14px}
+input{display:block;width:100%;margin-top:6px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;
+  font-size:14px;background:#fbfcfe;outline:none}
+input:focus{border-color:#9bbcff;background:#fff;box-shadow:0 0 0 3px rgba(37,99,235,.1)}
+button{width:100%;appearance:none;border:0;border-radius:10px;padding:11px;font-size:14px;font-weight:500;
+  background:var(--brand);color:#fff;cursor:pointer}
+button:disabled{background:#b9c4d4;cursor:not-allowed}
+.err{color:var(--danger);font-size:13px;min-height:20px;margin-top:12px;text-align:center}
+</style>
+</head>
+<body>
+<form class="card" id="form">
+  <div class="logo">云</div>
+  <h1>天翼云挂载</h1>
+  <p class="sub">请输入管理密码</p>
+  <label>管理密码<input id="pwd" type="password" autocomplete="current-password" autofocus placeholder="只需密码，无需账号"></label>
+  <button type="submit" id="btn">进入管理台</button>
+  <div class="err" id="err"></div>
+</form>
+<script>
+(function () {
+  'use strict';
+  var form = document.getElementById('form');
+  var pwd = document.getElementById('pwd');
+  var btn = document.getElementById('btn');
+  var err = document.getElementById('err');
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    err.textContent = '';
+    if (!pwd.value) { err.textContent = '请输入密码'; return; }
+    btn.disabled = true;
+    fetch('/_admin/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'tianyi-admin' },
+      body: JSON.stringify({ password: pwd.value })
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) {}
+        if (r.ok && j && j.ok) { location.reload(); return; }
+        err.textContent = (j && j.error) || '密码错误';
+        btn.disabled = false;
+        pwd.select();
+      });
+    }).catch(function () {
+      err.textContent = '网络错误，请重试';
+      btn.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>

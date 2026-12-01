@@ -1,0 +1,85 @@
+//go:build linux
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+	"github.com/tianyi-mount/tianyi-mount/internal/fusemount"
+	"github.com/tianyi-mount/tianyi-mount/internal/webadmin"
+)
+
+func fuseCmd(args []string) {
+	fs := flag.NewFlagSet("fuse", flag.ExitOnError)
+	mount := fs.String("mount", "", "挂载点目录（必需）")
+	allowOther := fs.Bool("allow-other", false, "允许其他用户访问挂载点")
+	_ = fs.Parse(args)
+	if *mount == "" {
+		fmt.Fprintln(os.Stderr, "必须指定 -mount 挂载点")
+		os.Exit(1)
+	}
+	c := newClient()
+	fmt.Println("挂载天翼云到", *mount, "（Ctrl+C 卸载）")
+	if err := fusemount.Mount(c, *mount, *allowOther); err != nil {
+		fmt.Fprintln(os.Stderr, "FUSE 挂载失败:", err)
+		os.Exit(1)
+	}
+}
+
+// multiFuse 管理个人云与家庭云两个独立的 FUSE 挂载点
+type multiFuse struct {
+	personal *fusemount.Manager
+	family   *fusemount.Manager
+	client   *cloud189.Client
+}
+
+func (m *multiFuse) mgr(space string) *fusemount.Manager {
+	if space == "family" {
+		if m.family == nil {
+			mp, _, _ := m.client.FuseSettings()
+			famCLI := m.client.ForSpace("family", m.familyID())
+			m.family = fusemount.NewManager(famCLI, mp)
+		}
+		return m.family
+	}
+	return m.personal
+}
+
+func (m *multiFuse) familyID() string {
+	_, fid := m.client.SpaceConfig()
+	if fid == "" {
+		if fams, err := m.client.FamilyList(); err == nil && len(fams) > 0 {
+			fid = fmt.Sprint(fams[0].FamilyID)
+		}
+	}
+	return fid
+}
+
+func (m *multiFuse) FuseStatus() map[string]interface{}    { return m.personal.FuseStatus() }
+func (m *multiFuse) FuseMount(mp string, allow bool) error { return m.personal.FuseMount(mp, allow) }
+func (m *multiFuse) FuseUnmount() error                    { return m.personal.FuseUnmount() }
+func (m *multiFuse) FuseApplyRoot() error                  { return m.personal.FuseApplyRoot() }
+
+func (m *multiFuse) FuseStatusFor(space string) map[string]interface{} {
+	return m.mgr(space).FuseStatus()
+}
+func (m *multiFuse) FuseMountFor(space, mp string, allow bool) error {
+	return m.mgr(space).FuseMount(mp, allow)
+}
+func (m *multiFuse) FuseUnmountFor(space string) error {
+	return m.mgr(space).FuseUnmount()
+}
+
+// newFuseController 返回 Linux 上的 FUSE 挂载控制器
+func newFuseController(c *cloud189.Client) webadmin.FuseController {
+	mp, _, auto := c.FuseSettings()
+	p := fusemount.NewManager(c, mp)
+	// 未开启自动挂载时，清掉上次进程留下的失效挂载，避免显示“已挂载”却不可用
+	if !auto {
+		p.CleanStale()
+	}
+	return &multiFuse{personal: p, client: c}
+}

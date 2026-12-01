@@ -1,0 +1,35 @@
+#!/bin/bash
+# 天翼云挂载 lifecycle 公共辅助（被各脚本 source，不单独执行）
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_ROOT="$(cd "${SELF_DIR}/.." && pwd)"
+
+# 二进制按架构选择（TRIM_APPDEST 为 target 目录，兼容直接指向 app 目录的情况）
+TY_BIN=""
+for _cand in "${TRIM_APPDEST:-}/tianyi-mount-linux-amd64" "${TRIM_APPDEST:-}/tianyi-mount-linux-arm64" \
+             "${APP_ROOT}/target/tianyi-mount-linux-amd64" "${APP_ROOT}/target/tianyi-mount-linux-arm64" \
+             "${APP_ROOT}/tianyi-mount-linux-amd64" "${APP_ROOT}/tianyi-mount-linux-arm64"; do
+    case "$(uname -m)" in
+        aarch64|arm64) case "${_cand}" in *arm64*) ;; *) continue ;; esac ;;
+        *) case "${_cand}" in *amd64*) ;; *) continue ;; esac ;;
+    esac
+    if [ -x "${_cand}" ]; then TY_BIN="${_cand}"; break; fi
+done
+unset _cand
+
+TY_LOG="${TRIM_PKGVAR:-/tmp}/tianymount.log"
+TY_PID="${TRIM_PKGVAR:-/tmp}/tianymount.pid"
+mkdir -p "$(dirname "${TY_LOG}")" 2>/dev/null || true
+
+ty_fail() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then echo "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true; fi
+    echo "[tianymount] $1" >&2
+    exit 1
+}
+
+ty_status() {
+    if [ -f "${TY_PID}" ]; then
+        pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then return 0; else rm -f "${TY_PID}"; fi
+    fi
+    return 1
+}

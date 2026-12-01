@@ -1,0 +1,512 @@
+//go:build linux
+
+package fusemount
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+)
+
+// node 表示一个天翼云文件/目录
+type node struct {
+	fs.Inode
+	client *cloud189.Client
+	id     string
+	name   string
+	isDir  bool
+	size   int64
+	path   string
+}
+
+// 目录列表缓存：FUSE 下 lookup / readdir 极频繁，而天翼 API 每次往返 100~600ms。
+// 缓存 30 秒后，打开同一个目录从多次 API 降到 0~1 次；写操作后主动失效。
+type cacheKey struct {
+	client *cloud189.Client
+	id     string
+}
+
+type cacheEntry struct {
+	objs []cloud189.Object
+	at   time.Time
+}
+
+const dirCacheTTL = 30 * time.Second
+
+var dirCache = struct {
+	sync.Mutex
+	m map[cacheKey]cacheEntry
+}{m: make(map[cacheKey]cacheEntry)}
+
+func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
+	k := cacheKey{client: c, id: id}
+	dirCache.Lock()
+	if e, ok := dirCache.m[k]; ok && time.Since(e.at) < dirCacheTTL {
+		objs := e.objs
+		dirCache.Unlock()
+		return objs, nil
+	}
+	dirCache.Unlock()
+
+	objs, err := c.List(id)
+	if err != nil {
+		return nil, err
+	}
+	dirCache.Lock()
+	dirCache.m[k] = cacheEntry{objs: objs, at: time.Now()}
+	dirCache.Unlock()
+	return objs, nil
+}
+
+func invalidateDirCache(c *cloud189.Client, ids ...string) {
+	dirCache.Lock()
+	defer dirCache.Unlock()
+	if len(ids) == 0 {
+		for k := range dirCache.m {
+			if k.client == c {
+				delete(dirCache.m, k)
+			}
+		}
+		return
+	}
+	for _, id := range ids {
+		delete(dirCache.m, cacheKey{client: c, id: id})
+	}
+}
+
+func childPathOf(n *node, name string) string {
+	if n.path == "" {
+		return name
+	}
+	return n.path + "/" + name
+}
+
+// inoOf 由文件 ID 派生稳定的 inode 号（否则内核会复用同一 inode）
+func inoOf(id string) uint64 {
+	if id == "" {
+		return 1
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	v := h.Sum64()
+	if v == 0 {
+		v = 1
+	}
+	return v
+}
+
+func (n *node) fillAttr(a *fuse.Attr) {
+	a.Mode = n.mode()
+	a.Size = uint64(n.size)
+	a.Mtime = uint64(time.Now().Unix())
+	a.Ino = inoOf(n.id)
+}
+
+func (n *node) attr(out *fuse.AttrOut) { n.fillAttr(&out.Attr) }
+
+func (n *node) mode() uint32 {
+	if n.isDir {
+		return fuse.S_IFDIR | 0755
+	}
+	return fuse.S_IFREG | 0644
+}
+
+func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	n.attr(out)
+	return fs.OK
+}
+
+// Setattr 支持 truncate 与 touch（utimes）
+func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if _, ok := in.GetSize(); ok && n.client.FileReadOnly() {
+		return syscall.EROFS
+	}
+	if size, ok := in.GetSize(); ok {
+		n.size = int64(size)
+		if wf, ok := f.(*createFile); ok {
+			if err := wf.tmp.Truncate(int64(size)); err == nil {
+				wf.size = int64(size)
+			}
+		}
+	}
+	n.attr(out)
+	return fs.OK
+}
+
+// Lookup 查找子节点：先用已缓存 inode，再查目录列表缓存，最后才落 API
+func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if !n.isDir {
+		return nil, syscall.ENOTDIR
+	}
+	if inode := n.GetChild(name); inode != nil {
+		if ch, ok := inode.Operations().(*node); ok {
+			ch.fillAttr(&out.Attr)
+			return inode, fs.OK
+		}
+	}
+	objs, err := cachedList(n.client, n.id)
+	if err != nil {
+		objs = nil
+	}
+	var found cloud189.Object
+	for _, obj := range objs {
+		if obj.GetName() == name {
+			found = obj
+			break
+		}
+	}
+	if found == nil {
+		obj, e := n.client.GetByPath(childPathOf(n, name))
+		if e != nil {
+			return nil, syscall.ENOENT
+		}
+		found = obj
+	}
+	child := &node{
+		client: n.client, id: found.GetID(), name: name,
+		isDir: found.IsDir(), size: found.GetSize(), path: childPathOf(n, name),
+	}
+	child.fillAttr(&out.Attr)
+	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
+}
+
+// Readdir 列出目录：一次 API（或命中缓存），并把子项预建进 inode，
+// 这样随后 ls -la 的逐项 stat 不会再逐个触发 Lookup → 天翼 API。
+func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	if !n.isDir {
+		return nil, syscall.ENOTDIR
+	}
+	objs, err := cachedList(n.client, n.id)
+	if err != nil {
+		return nil, syscall.EIO
+	}
+	entries := make([]fuse.DirEntry, 0, len(objs))
+	seen := make(map[string]bool, len(objs))
+	for _, obj := range objs {
+		name := obj.GetName()
+		seen[name] = true
+		mode := uint32(fuse.S_IFREG)
+		if obj.IsDir() {
+			mode = uint32(fuse.S_IFDIR)
+		}
+		child := &node{
+			client: n.client, id: obj.GetID(), name: name,
+			isDir: obj.IsDir(), size: obj.GetSize(), path: childPathOf(n, name),
+		}
+		inode := n.GetChild(name)
+		if inode != nil {
+			if old, ok := inode.Operations().(*node); ok {
+				old.id, old.size, old.isDir, old.path = child.id, child.size, child.isDir, child.path
+			}
+		} else {
+			inode = n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)})
+		}
+		_ = n.AddChild(name, inode, true)
+		entries = append(entries, fuse.DirEntry{Name: name, Mode: mode, Ino: inoOf(obj.GetID())})
+	}
+	for name := range n.Children() {
+		if !seen[name] {
+			n.RmChild(name)
+		}
+	}
+	return fs.NewListDirStream(entries), fs.OK
+}
+
+// Open 打开文件：目录直接返回；文件返回流式读取句柄
+func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if n.isDir {
+		return nil, 0, fs.OK
+	}
+	// 以写方式打开：支持覆盖（O_TRUNC）与追加
+	if flags&uint32(os.O_WRONLY|os.O_RDWR) != 0 {
+		if n.client.FileReadOnly() {
+			return nil, 0, syscall.EROFS
+		}
+		wf, err := newCreateFile(n.client, n.name, "", n.path)
+		if err != nil {
+			return nil, 0, syscall.EIO
+		}
+		if flags&uint32(os.O_TRUNC) == 0 && n.id != "" {
+			if err := n.client.Download(n.id, wf.tmp); err != nil {
+				wf.cleanup()
+				return nil, 0, syscall.EIO
+			}
+			if st, err := wf.tmp.Stat(); err == nil {
+				wf.size = st.Size()
+			}
+		}
+		return wf, 0, fs.OK
+	}
+	return &openFile{client: n.client, fileID: n.id, size: n.size}, 0, fs.OK
+}
+
+// Create 新建文件
+func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
+	if n.client.FileReadOnly() {
+		return nil, nil, 0, syscall.EROFS
+	}
+	if !n.isDir {
+		return nil, nil, 0, syscall.ENOTDIR
+	}
+	childPath := name
+	if n.path != "" {
+		childPath = n.path + "/" + name
+	}
+	wf, err := newCreateFile(n.client, name, n.id, childPath)
+	if err != nil {
+		return nil, nil, 0, syscall.EIO
+	}
+	invalidateDirCache(n.client, n.id)
+	child := &node{client: n.client, name: name, path: childPath}
+	wf.owner = child
+	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(childPath)})
+	return inode, wf, 0, fs.OK
+}
+
+// Mkdir 新建目录
+func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if n.client.FileReadOnly() {
+		return nil, syscall.EROFS
+	}
+	if !n.isDir {
+		return nil, syscall.ENOTDIR
+	}
+	childPath := name
+	if n.path != "" {
+		childPath = n.path + "/" + name
+	}
+	if err := n.client.Mkdir(childPath); err != nil {
+		return nil, syscall.EIO
+	}
+	invalidateDirCache(n.client, n.id)
+	obj, err := n.client.GetByPath(childPath)
+	if err != nil {
+		return nil, syscall.EIO
+	}
+	child := &node{client: n.client, id: obj.GetID(), name: name, isDir: true, path: childPath}
+	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
+}
+
+// Unlink 删除文件
+func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
+	if n.client.FileReadOnly() {
+		return syscall.EROFS
+	}
+	childPath := name
+	if n.path != "" {
+		childPath = n.path + "/" + name
+	}
+	if err := n.client.Remove(childPath); err != nil {
+		return syscall.EIO
+	}
+	invalidateDirCache(n.client, n.id)
+	return fs.OK
+}
+
+// Rmdir 删除目录
+func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
+	return n.Unlink(ctx, name)
+}
+
+// Rename 重命名/移动
+func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	if n.client.FileReadOnly() {
+		return syscall.EROFS
+	}
+	oldPath := name
+	if n.path != "" {
+		oldPath = n.path + "/" + name
+	}
+	newParentNode, ok := newParent.(*node)
+	if !ok {
+		return syscall.EINVAL
+	}
+	var err error
+	if newParentNode.path == n.path {
+		err = n.client.Rename(oldPath, newName)
+	} else {
+		err = n.client.Move(oldPath, newParentNode.path)
+	}
+	if err != nil {
+		return syscall.EIO
+	}
+	invalidateDirCache(n.client, n.id)
+	if newParentNode.id != n.id {
+		invalidateDirCache(n.client, newParentNode.id)
+	}
+	return fs.OK
+}
+
+// openFile 流式读取句柄（按偏移量复用连接，支持随机读）
+type openFile struct {
+	client *cloud189.Client
+	fileID string
+	size   int64
+
+	mu   sync.Mutex
+	body io.ReadCloser
+	off  int64
+}
+
+func (f *openFile) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if off != f.off || f.body == nil {
+		if f.body != nil {
+			_ = f.body.Close()
+			f.body = nil
+		}
+		body, err := f.client.DownloadFrom(f.fileID, off)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[fuse] 读取 %s 失败: %v\n", f.fileID, err)
+			return nil, syscall.EIO
+		}
+		f.body = body
+		f.off = off
+	}
+	n, err := io.ReadFull(f.body, dest)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, syscall.EIO
+	}
+	f.off += int64(n)
+	return fuse.ReadResultData(dest[:n]), fs.OK
+}
+
+func (f *openFile) Release(ctx context.Context) syscall.Errno {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.body != nil {
+		_ = f.body.Close()
+		f.body = nil
+	}
+	return fs.OK
+}
+
+// createFile 写入句柄：先写临时文件，Release 时上传
+type createFile struct {
+	client *cloud189.Client
+	owner  *node
+	name   string
+	dirID  string
+	path   string
+
+	mu       sync.Mutex
+	tmp      *os.File
+	size     int64
+	closed   bool
+	uploaded bool
+	dirty    bool
+}
+
+func newCreateFile(c *cloud189.Client, name, dirID, path string) (*createFile, error) {
+	dir := os.Getenv("TIANYI_TMPDIR")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	tf, err := os.CreateTemp(dir, "tianyi-fuse-*")
+	if err != nil {
+		return nil, err
+	}
+	return &createFile{client: c, name: name, dirID: dirID, path: path, tmp: tf}, nil
+}
+
+func (w *createFile) cleanup() {
+	name := w.tmp.Name()
+	_ = w.tmp.Close()
+	_ = os.Remove(name)
+}
+
+func (w *createFile) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.tmp.WriteAt(data, off)
+	if err != nil {
+		return 0, syscall.EIO
+	}
+	w.dirty = true
+	if end := off + int64(n); end > w.size {
+		w.size = end
+		if w.owner != nil {
+			w.owner.size = end
+		}
+	}
+	return uint32(n), fs.OK
+}
+
+// Flush 在 close() 时被内核同步等待，在这里完成上传，保证 close 返回后文件已可读
+func (w *createFile) Flush(ctx context.Context) syscall.Errno {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.doUploadLocked()
+}
+
+func (w *createFile) Release(ctx context.Context) syscall.Errno {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	errno := w.doUploadLocked()
+	if !w.closed {
+		w.closed = true
+		_ = w.tmp.Close()
+		_ = os.Remove(w.tmp.Name())
+	}
+	return errno
+}
+
+func (w *createFile) doUploadLocked() syscall.Errno {
+	// 内核可能在写入前先发一次 FLUSH（此时文件还是空的），因此只有内容变化时才重新上传
+	if w.uploaded && !w.dirty {
+		return fs.OK
+	}
+	_ = w.tmp.Sync()
+
+	dirID := w.dirID
+	if dirID == "" {
+		dir := filepath.Dir(w.path)
+		if dir == "." || dir == "/" {
+			dir = ""
+		}
+		id, err := w.client.GetIDByPath(dir)
+		if err != nil {
+			return syscall.EIO
+		}
+		dirID = id
+	}
+	res, err := w.client.UploadFromPath(w.tmp.Name(), w.name, dirID, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[fuse] 上传 %s 失败: %v\n", w.name, err)
+		return syscall.EIO
+	}
+	w.uploaded = true
+	w.dirty = false
+	if w.owner != nil {
+		w.owner.id = res.File.ID
+		w.owner.size = res.File.Size
+	}
+	return fs.OK
+}
+
+var _ fs.NodeGetattrer = (*node)(nil)
+var _ fs.NodeSetattrer = (*node)(nil)
+var _ fs.NodeLookuper = (*node)(nil)
+var _ fs.NodeReaddirer = (*node)(nil)
+var _ fs.NodeOpener = (*node)(nil)
+var _ fs.NodeCreater = (*node)(nil)
+var _ fs.NodeMkdirer = (*node)(nil)
+var _ fs.NodeUnlinker = (*node)(nil)
+var _ fs.NodeRenamer = (*node)(nil)
+var _ fs.FileReader = (*openFile)(nil)
+var _ fs.FileWriter = (*createFile)(nil)
+var _ fs.FileReleaser = (*openFile)(nil)
+var _ fs.FileReleaser = (*createFile)(nil)
+var _ fs.FileFlusher = (*createFile)(nil)

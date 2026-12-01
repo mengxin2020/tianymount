@@ -1,0 +1,242 @@
+package webdav
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+	"golang.org/x/net/webdav"
+)
+
+// familyPrefix 是 WebDAV 根目录下暴露家庭云的虚拟目录名。
+// 例如：http://<NAS>:5255/家庭云/
+const familyPrefix = "家庭云"
+
+// MultiFileSystem 把个人云作为 WebDAV 根，并挂载一个虚拟的「家庭云」子目录。
+// 个人云与家庭云使用独立的云盘客户端，文件树和缓存互不污染。
+type MultiFileSystem struct {
+	personal      *FileSystem
+	family        *FileSystem
+	familyMu      sync.Mutex
+	familyTried   bool
+	familyProvide func() *cloud189.Client
+}
+
+// NewMultiFileSystem 个人云作为根；familyProvider 按需返回家庭云客户端。
+func NewMultiFileSystem(personal *cloud189.Client, familyProvider func() *cloud189.Client) *MultiFileSystem {
+	return &MultiFileSystem{personal: NewFileSystem(personal), familyProvide: familyProvider}
+}
+
+func (m *MultiFileSystem) familyFS() *FileSystem {
+	m.familyMu.Lock()
+	defer m.familyMu.Unlock()
+	if !m.familyTried {
+		m.familyTried = true
+		if m.familyProvide != nil {
+			if c := m.familyProvide(); c != nil {
+				m.family = NewFileSystem(c)
+				m.family.SetReadOnly(m.personal.ReadOnly())
+			}
+		}
+	}
+	return m.family
+}
+
+// SetBase / SetReadOnly 保持与原 FileSystem 一致的管理端接口。
+// 根目录限制只作用于个人云；家庭云始终是整个云盘。
+func (m *MultiFileSystem) SetBase(base string) { m.personal.SetBase(base) }
+func (m *MultiFileSystem) Base() string        { return m.personal.Base() }
+func (m *MultiFileSystem) SetReadOnly(ro bool) {
+	m.personal.SetReadOnly(ro)
+	if f := m.familyFS(); f != nil {
+		f.SetReadOnly(ro)
+	}
+}
+
+// splitName 判断路径属于家庭云还是个人云，并返回去掉虚拟前缀后的子路径。
+func splitName(name string) (bool, string) {
+	name = strings.Trim(cleanPath(name), "/")
+	if name == familyPrefix {
+		return true, ""
+	}
+	if strings.HasPrefix(name, familyPrefix+"/") {
+		return true, strings.TrimPrefix(name, familyPrefix+"/")
+	}
+	return false, name
+}
+
+func (m *MultiFileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
+	family, sub := splitName(name)
+	if !family {
+		return m.personal.Mkdir(ctx, name, perm)
+	}
+	f := m.familyFS()
+	if f == nil {
+		return os.ErrNotExist
+	}
+	if sub == "" {
+		return errors.New("cannot create family root")
+	}
+	return f.Mkdir(ctx, sub, perm)
+}
+
+func (m *MultiFileSystem) RemoveAll(ctx context.Context, name string) error {
+	family, sub := splitName(name)
+	if !family {
+		return m.personal.RemoveAll(ctx, name)
+	}
+	f := m.familyFS()
+	if f == nil {
+		return os.ErrNotExist
+	}
+	if sub == "" {
+		return errors.New("cannot remove family root")
+	}
+	return f.RemoveAll(ctx, sub)
+}
+
+func (m *MultiFileSystem) Rename(ctx context.Context, oldName, newName string) error {
+	oldFamily, oldSub := splitName(oldName)
+	newFamily, newSub := splitName(newName)
+	if oldFamily != newFamily {
+		return errors.New("不能跨空间移动或重命名")
+	}
+	if !oldFamily {
+		return m.personal.Rename(ctx, oldName, newName)
+	}
+	f := m.familyFS()
+	if f == nil {
+		return os.ErrNotExist
+	}
+	if oldSub == "" || newSub == "" {
+		return errors.New("cannot rename family root")
+	}
+	return f.Rename(ctx, oldSub, newSub)
+}
+
+func (m *MultiFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	family, sub := splitName(name)
+	if !family {
+		return m.personal.Stat(ctx, name)
+	}
+	f := m.familyFS()
+	if f == nil {
+		return nil, os.ErrNotExist
+	}
+	fi, err := f.Stat(ctx, sub)
+	if err != nil {
+		return nil, err
+	}
+	if sub == "" {
+		return &renamedInfo{FileInfo: fi, name: familyPrefix}, nil
+	}
+	return fi, nil
+}
+
+func (m *MultiFileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	family, sub := splitName(name)
+	if family {
+		f := m.familyFS()
+		if f == nil {
+			return nil, os.ErrNotExist
+		}
+		if sub == "" && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+			return nil, errors.New("家庭云根目录不可写")
+		}
+		file, err := f.OpenFile(ctx, sub, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if sub == "" {
+			return &namedFile{File: file, name: familyPrefix}, nil
+		}
+		return file, nil
+	}
+	file, err := m.personal.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	// 根目录列表额外附加「家庭云」虚拟目录
+	if cleanPath(name) == "" && flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		return &multiRootDir{File: file, fs: m}, nil
+	}
+	return file, nil
+}
+
+// multiRootDir 在个人云根目录列表后追加家庭云虚拟目录。
+type multiRootDir struct {
+	webdav.File
+	fs   *MultiFileSystem
+	ents []os.FileInfo
+	read int
+}
+
+func (d *multiRootDir) Readdir(count int) ([]os.FileInfo, error) {
+	if d.ents == nil {
+		ents, err := d.File.Readdir(-1)
+		if err != nil {
+			return nil, err
+		}
+		if d.fs.familyFS() != nil {
+			ents = append(ents, virtualDirInfo{name: familyPrefix})
+		}
+		d.ents = ents
+	}
+	if count <= 0 {
+		res := d.ents[d.read:]
+		d.read = len(d.ents)
+		return res, nil
+	}
+	if d.read >= len(d.ents) {
+		return nil, io.EOF
+	}
+	end := d.read + count
+	if end > len(d.ents) {
+		end = len(d.ents)
+	}
+	res := d.ents[d.read:end]
+	d.read = end
+	return res, nil
+}
+
+// namedFile 覆盖目录自身的显示名称，供 /家庭云/ 的 PROPFIND 使用。
+type namedFile struct {
+	webdav.File
+	name string
+}
+
+func (f *namedFile) Stat() (os.FileInfo, error) {
+	fi, err := f.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return &renamedInfo{FileInfo: fi, name: f.name}, nil
+}
+
+func (f *namedFile) Readdir(count int) ([]os.FileInfo, error) {
+	return f.File.Readdir(count)
+}
+
+type renamedInfo struct {
+	os.FileInfo
+	name string
+}
+
+func (i *renamedInfo) Name() string { return i.name }
+
+type virtualDirInfo struct{ name string }
+
+func (v virtualDirInfo) Name() string       { return v.name }
+func (v virtualDirInfo) Size() int64        { return 0 }
+func (v virtualDirInfo) Mode() os.FileMode  { return os.ModeDir | 0555 }
+func (v virtualDirInfo) ModTime() time.Time { return time.Now() }
+func (v virtualDirInfo) IsDir() bool        { return true }
+func (v virtualDirInfo) Sys() interface{}   { return nil }
+
+// 确保 MultiFileSystem 满足 webdav.FileSystem 接口。
+var _ webdav.FileSystem = (*MultiFileSystem)(nil)

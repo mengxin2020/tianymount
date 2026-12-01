@@ -1,0 +1,9 @@
+#!/bin/bash
+set -uo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "${SELF_DIR}/_common"
+if [ -f "${TY_PID}" ]; then
+    pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
+    [ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null || true
+fi
+exit 0

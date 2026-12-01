@@ -1,0 +1,16 @@
+# Build artifacts
+/build/
+*.fpk
+tianyi-mount
+tianyi-mount-linux-*
+
+# Local credentials and runtime data
+*.json
+!packaging/**/*.json
+*.log
+*.pid
+.tmp/
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
