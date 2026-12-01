@@ -74,6 +74,10 @@ WebDAV 地址：`http://<NAS IP>:5255`。家庭云在 WebDAV 根目录下以 `/�
 - `packaging/`：FPK 图标、生命周期脚本、配置与清单模板
 - `scripts/`：二进制与 FPK 构建脚本
 
+## 许可与免责声明
+
+本项目采用 [GNU AGPL-3.0](LICENSE) 授权；上游来源与第三方依赖说明见 [NOTICE.md](NOTICE.md)。使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)，了解非官方声明、合规使用要求、数据风险与责任限制。
+
 ## 安全说明
 
 登录 token、WebDAV 密码和管理页密码只保存在本机配置文件中。不要把配置文件、token 或 NAS 上导出的用户数据提交到仓库。安装向导中的默认 WebDAV 凭据仅用于首次安装，请在管理页修改。
