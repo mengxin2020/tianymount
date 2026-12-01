@@ -487,6 +487,10 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
 (function () {
   'use strict';
 
+  var STATUS_POLL_MS = 10000;
+  var FUSE_POLL_MS = 30000;
+  var QUOTA_TTL_MS = 300000;
+
   var state = {
     tab: 'overview',
     loggedIn: false,
@@ -573,6 +577,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
     state.tab = name;
     $$('.tab').forEach(function (b) { b.classList.toggle('active', b.dataset.tab === name); });
     $$('.tab-panel').forEach(function (p) { p.hidden = p.id !== 'tab-' + name; });
+    if (name === 'overview' && state.loggedIn) loadQuota();
     if (name === 'files') { if (state.loggedIn) loadList(); loadFuse(); }
     if (name === 'settings') loadSettings();
     if (name === 'logs') loadLogs();
@@ -613,7 +618,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       $('#accAvatar').textContent = name.slice(0, 1);
       $('#accLogin').textContent = (d.login_name || d.user_id || '') + (d.login_type === 'qrcode' ? ' · 扫码登录' : d.login_type === 'password' ? ' · 密码登录' : '');
       $('#accType').textContent = '已登录';
-      if (!state.quotaAt || Date.now() - state.quotaAt > 60000) loadQuota();
+      if (state.tab === 'overview' && (!state.quotaAt || Date.now() - state.quotaAt > QUOTA_TTL_MS)) loadQuota();
     } else {
       updateQR(d);
       if (d.status === 'waiting') setPill('等待扫码', 'warn');
@@ -1333,13 +1338,13 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
 
   loadStatus();
   loadFuse();
-  setInterval(loadStatus, 3000);
+  setInterval(loadStatus, STATUS_POLL_MS);
   setInterval(function () {
     if (state.tab === 'logs' && $('#logAuto').checked) loadLogs();
   }, 3000);
   setInterval(function () {
     if (state.tab === 'files') loadFuse();
-  }, 5000);
+  }, FUSE_POLL_MS);
 })();
 </script>
 </body>
