@@ -1,6 +1,6 @@
 # NOTICE
 
-Copyright (c) 2026 tianymount contributors
+Copyright (c) 2026 mengxin2020
 
 本项目依据 GNU Affero General Public License v3.0 发布，完整许可证文本见 [LICENSE](LICENSE)。
 
