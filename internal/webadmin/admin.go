@@ -31,6 +31,9 @@ var indexHTML []byte
 //go:embed login.html
 var loginHTML []byte
 
+//go:embed favicon.png
+var faviconPNG []byte
+
 const adminCookieName = "tm_admin"
 const adminCookieTTL = 7 * 24 * time.Hour
 
@@ -300,6 +303,12 @@ func (a *Admin) csrfOnly(h http.HandlerFunc) http.HandlerFunc {
 		}
 		h(w, r)
 	}
+}
+
+func serveFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(faviconPNG)
 }
 
 func (a *Admin) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -1347,6 +1356,10 @@ func respondErr(w http.ResponseWriter, code int, err error) {
 func (a *Admin) Wrap(next http.Handler) http.Handler {
 	admin := a.Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/favicon.ico" || r.URL.Path == "/_admin/favicon.ico" {
+			serveFavicon(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/_admin") {
 			admin.ServeHTTP(w, r)
 			return
