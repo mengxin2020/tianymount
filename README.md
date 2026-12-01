@@ -1,60 +1,68 @@
 # tianymount
 
-天翼云盘挂载工具：把个人云和家庭云通过 WebDAV / FUSE 暴露给 NAS、播放器和下载器使用，支持扫码登录、目录读写、CAS 秒传、统一根目录与只读保护。
+`tianymount` 是一个面向飞牛 NAS 的天翼云盘挂载工具。它把天翼云盘账户映射为 WebDAV 服务和本地 FUSE 目录，并提供网页管理端完成登录、文件管理、挂载和运行状态查看。
+
+## 功能
+
+- 天翼云盘扫码登录，也支持账号密码和 Token 导入
+- WebDAV 访问：个人云作为根目录，启用家庭云后可通过 `/家庭云/` 访问
+- FUSE 本地挂载：个人云与家庭云各自独立挂载点
+- 网页管理端：登录、文件浏览/上传/下载/重命名/移动/删除、容量、日志和设置
+- CAS 秒传，上传失败自动回退普通上传
+- 统一根目录限制与只读保护
+- 家庭云默认关闭；开启后才显示家庭云文件、设置、容量和 WebDAV 目录，关闭时不会查询家庭云信息
+- 支持 x86-64 与 ARM64 架构
 
 ## 架构支持
 
-| 目标 | Go 架构 | FPK 平台 | 产物 |
+| 设备架构 | Go 架构 | FPK 平台 | 安装包 |
 |---|---|---|---|
 | x86-64 | `linux/amd64` | `x86` | `tianymount_<version>_x86.fpk` |
-| ARM64 | `linux/arm64` | `arm` | `tianymount_<version>_arm.fpk` |
+| ARM64 / aarch64 | `linux/arm64` | `arm` | `tianymount_<version>_arm.fpk` |
 
-FPK 内的生命周期脚本会按 `uname -m` 自动选择对应二进制；两个包分别只携带本架构的二进制，避免装错架构后启动失败。
+安装包只携带对应架构的二进制。FPK 生命周期脚本会按 `uname -m` 选择正确的程序。
 
-## 构建
+## 安装
 
-需要 Go 1.24+ 和 Python 3。
+1. 从 [Releases](https://github.com/mengxin2020/tianymount/releases) 下载与设备架构匹配的 FPK。
+2. 在飞牛 NAS 的「应用中心」中选择「手动安装应用」，上传 FPK。
+3. 安装后打开桌面图标进入管理页，使用天翼云盘 App 扫码登录。
+4. 在飞牛「文件管理 → 添加远程存储 → WebDAV」中填写：
+   - 地址：`http://<NAS IP>:5255`
+   - 用户名/密码：安装向导中设置的 WebDAV 凭据，或管理页中修改后的凭据
+5. 如需使用家庭云，在管理页「概览」勾选「启用家庭云」。启用后 WebDAV 地址为 `http://<NAS IP>:5255/家庭云/`。
 
-```bash
-# 同时构建 x86 与 ARM64 的二进制和 FPK
-bash scripts/build.sh
+同版本安装包无法在应用中心直接覆盖。更新同版本前请备份配置，再卸载旧包后安装，或通过命令行覆盖应用目录中的文件。不要上传或提交配置文件。
 
-# 只构建 ARM64
-bash scripts/build.sh --arch arm64
-```
+## 服务端口
 
-产物在 `build/`：
+| 端口 | 用途 |
+|---|---|
+| `8055` | 网页管理端，访问 `/_admin` |
+| `5255` | WebDAV 服务 |
 
-- `tianyi-mount-linux-amd64`
-- `tianyi-mount-linux-arm64`
-- `tianymount_<version>_x86.fpk`
-- `tianymount_<version>_arm.fpk`
+管理页地址：`http://<NAS IP>:8055/_admin`。
 
-也可以只编译 Go 二进制：
+## 命令行使用
 
-```bash
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
-  go build -trimpath -ldflags "-s -w -X main.version=$(cat VERSION)" \
-  -o build/tianyi-mount-linux-arm64 .
-```
-
-## 运行
+二进制可直接运行，不依赖 FPK：
 
 ```bash
 # 扫码登录
 ./tianyi-mount-linux-arm64 login
 
-# 启动服务：8055 管理端，5255 WebDAV
+# 启动 WebDAV 与管理端
 ./tianyi-mount-linux-arm64 webdav -addr :8055 -dav-addr :5255
 
-# 挂载为本地目录（需要 /dev/fuse）
+# FUSE 挂载（需要 /dev/fuse 和相应权限）
 ./tianyi-mount-linux-arm64 fuse -mount /mnt/tianyi
+
+# 查看目录
+./tianyi-mount-linux-arm64 ls /
+
+# 查看版本
+./tianyi-mount-linux-arm64 version
 ```
-
-管理页面：`http://<NAS IP>:8055/_admin`。  
-WebDAV 地址：`http://<NAS IP>:5255`。
-
-家庭云默认关闭。在管理页「概览」中勾选「启用家庭云」后，才会显示家庭云容量、文件面板、FUSE 挂载设置，以及 WebDAV 根目录下的 `/家庭云/`。关闭时会自动卸载家庭云挂载点。
 
 ## 环境变量
 
@@ -62,24 +70,50 @@ WebDAV 地址：`http://<NAS IP>:5255`。
 |---|---|---|
 | `TIANYI_CONFIG` | 配置文件路径 | `~/.tianyi-mount.json` |
 | `TIANYI_TMPDIR` | 上传临时目录 | 系统临时目录 |
-| `TIANYI_USER` | WebDAV 用户名 | 空（不校验） |
-| `TIANYI_PASS` | WebDAV 密码 | 空（不校验） |
+| `TIANYI_USER` | WebDAV 用户名 | 空，表示不启用认证 |
+| `TIANYI_PASS` | WebDAV 密码 | 空 |
 | `TIANYI_LOG` | 日志文件路径 | 标准输出 |
 
-## 目录结构
+## 从源码构建
 
-- 根目录：Go 命令行入口与构建脚本
-- `internal/cloud189/`：天翼云盘 API、登录、文件操作与上传
+需要 Go 1.24+ 和 Python 3。
+
+```bash
+# 构建 x86 与 ARM64 的二进制和 FPK
+bash scripts/build.sh
+
+# 只构建 ARM64
+bash scripts/build.sh --arch arm64
+```
+
+产物位于 `build/`：
+
+- `tianyi-mount-linux-amd64`
+- `tianyi-mount-linux-arm64`
+- `tianymount_<version>_x86.fpk`
+- `tianymount_<version>_arm.fpk`
+
+也可以单独编译：
+
+```bash
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+  go build -trimpath -ldflags "-s -w -X main.version=$(cat VERSION)" \
+  -o build/tianyi-mount-linux-arm64 .
+```
+
+## 项目结构
+
+- `internal/cloud189/`：天翼云盘 API、登录、文件操作、家庭云与上传
 - `internal/webdav/`：WebDAV 文件系统与个人云/家庭云分流
 - `internal/fusemount/`：FUSE 文件系统
 - `internal/webadmin/`：网页管理端，HTML 通过 `go:embed` 编译进二进制
 - `packaging/`：FPK 图标、生命周期脚本、配置与清单模板
 - `scripts/`：二进制与 FPK 构建脚本
 
+## 安全与隐私
+
+登录 token、WebDAV 密码和管理页密码只保存在本机配置文件中。请不要提交、上传或分享配置文件。安装向导中的默认 WebDAV 凭据仅供首次安装使用，建议安装后立即修改。
+
 ## 许可与免责声明
 
-本项目采用 [GNU AGPL-3.0](LICENSE) 授权；上游来源与第三方依赖说明见 [NOTICE.md](NOTICE.md)。使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)，了解非官方声明、合规使用要求、数据风险与责任限制。
-
-## 安全说明
-
-登录 token、WebDAV 密码和管理页密码只保存在本机配置文件中。不要把配置文件、token 或 NAS 上导出的用户数据提交到仓库。安装向导中的默认 WebDAV 凭据仅用于首次安装，请在管理页修改。
+本项目采用 [GNU AGPL-3.0](LICENSE) 授权。上游来源与依赖说明见 [NOTICE.md](NOTICE.md)，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。本项目不是中国电信或天翼云盘的官方产品。
