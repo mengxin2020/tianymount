@@ -307,10 +307,11 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
           <div class="quota-top"><span>个人云空间</span><span id="quotaText">—</span></div>
           <div class="bar"><i id="quotaBar"></i></div>
         </div>
-        <div class="quota">
+        <div class="quota family-only" id="famQuota" hidden>
           <div class="quota-top"><span>家庭云空间</span><span id="famQuotaText">—</span></div>
           <div class="bar"><i id="famQuotaBar"></i></div>
         </div>
+        <label class="check inline" style="margin-top:14px"><input type="checkbox" id="setFamilyEnabled"> 启用家庭云（关闭后隐藏家庭云文件、挂载与 WebDAV 目录）</label>
         <div class="row" style="margin-top:14px">
           <button class="btn ghost" id="btnRefresh" type="button">刷新状态</button>
           <button class="btn danger ghost" id="btnLogout" type="button">退出登录</button>
@@ -326,7 +327,8 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
           <div><span>WebDAV 账号</span><code id="davUser">未启用认证</code></div>
           <div><span>版本 / 运行时长</span><code id="verText">—</code></div>
         </div>
-        <p class="hint">在飞牛「文件管理 → 远程挂载 → WebDAV」中填写上方地址与账号密码即可挂载个人云；家庭云在同一地址下，路径填 <code>/家庭云</code>。也可通过 FUSE 分别挂载到本地目录。</p>
+        <p class="hint">在飞牛「文件管理 → 远程挂载 → WebDAV」中填写上方地址与账号密码即可挂载个人云，也可通过 FUSE 挂载到本地目录。</p>
+        <p class="hint family-only" id="familyHint" hidden>启用家庭云后，在同一 WebDAV 地址下路径填 <code>/家庭云</code>，也可在文件页单独挂载家庭云。</p>
       </div>
     </div>
   </section>
@@ -375,7 +377,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
         <div class="empty" data-role="empty" hidden>这个目录还是空的</div>
         <div class="uploads" data-role="uploads" hidden></div>
       </div>
-      <div class="space-panel" id="panel-family">
+      <div class="space-panel family-only" id="panel-family" hidden>
         <div class="space-head"><h3>家庭云</h3><span class="space-tag">家庭共享空间</span></div>
         <div class="toolbar">
           <button class="btn ghost sm" data-act="up" type="button">上级目录</button>
@@ -488,6 +490,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
   var state = {
     tab: 'overview',
     loggedIn: false,
+    familyEnabled: false,
     path: '',
     items: [],
     selected: {},
@@ -585,8 +588,17 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
     p.className = 'pill' + (cls ? ' ' + cls : '');
   }
 
+  function applyFamilyVisibility() {
+    var enabled = !!state.familyEnabled;
+    var toggle = $('#setFamilyEnabled');
+    if (toggle) toggle.checked = enabled;
+    $$('.family-only').forEach(function (e) { e.hidden = !enabled; });
+  }
+
   function applyStatus(d) {
     state.status = d;
+    state.familyEnabled = !!d.family_enabled;
+    applyFamilyVisibility();
     state.loggedIn = !!d.logged_in;
     state.fileRoot = String(d.file_root || '').replace(/^\/+|\/+$/g, '');
     state.fileReadOnly = !!d.file_root_read_only;
@@ -666,10 +678,10 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
     api('/_admin/api/quota').then(function (d) {
       state.quotaAt = Date.now();
       applyQuota($('#quotaText'), $('#quotaBar'), d.personal || { total: d.total, used: d.used, free: d.free });
-      applyQuota($('#famQuotaText'), $('#famQuotaBar'), d.family);
+      if (state.familyEnabled) applyQuota($('#famQuotaText'), $('#famQuotaBar'), d.family);
     }).catch(function () {
       $('#quotaText').textContent = '读取失败';
-      $('#famQuotaText').textContent = '读取失败';
+      if (state.familyEnabled) $('#famQuotaText').textContent = '读取失败';
     });
   }
 
@@ -735,6 +747,22 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
   $('#btnRefresh').addEventListener('click', function () {
     api('/_admin/api/refresh').then(function (d) { toast(d.msg || '状态正常'); loadStatus(); })
       .catch(function (e) { toast(e.message, true); });
+  });
+
+  $('#setFamilyEnabled').addEventListener('change', function () {
+    var box = this;
+    var enabled = box.checked;
+    box.disabled = true;
+    post('/_admin/api/settings', { scope: 'family', family_enabled: enabled }).then(function () {
+      state.familyEnabled = enabled;
+      state.quotaAt = 0;
+      applyFamilyVisibility();
+      if (enabled) loadList();
+      toast(enabled ? '家庭云已启用' : '家庭云已关闭');
+    }).catch(function (e) {
+      box.checked = !enabled;
+      toast(e.message, true);
+    }).then(function () { box.disabled = false; });
   });
 
   $('#btnLogout').addEventListener('click', function () {
@@ -1046,7 +1074,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
   function loadList() {
     if (!panels.personal) return;
     panels.personal.load();
-    panels.family.load();
+    if (state.familyEnabled && panels.family) panels.family.load();
   }
 
   // 初始化双栏面板；state.path 作为个人面板路径的别名，兼容旧代码
@@ -1062,7 +1090,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
   function loadFuse() {
     if (!panels.personal) return;
     panels.personal.loadFuse();
-    panels.family.loadFuse();
+    if (state.familyEnabled && panels.family) panels.family.loadFuse();
   }
 
   // ---- 布局固定为上下结构（兼容旧按钮：如存在则同步文案）----

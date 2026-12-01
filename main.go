@@ -163,21 +163,27 @@ func webdavCmd(args []string) {
 	}
 
 	// WebDAV：个人云作为根，家庭云作为 /家庭云/ 虚拟目录。
-	// 家庭云客户端按需派生（共享登录态，独立 familyId 与缓存），失败时仅隐藏该虚拟目录。
-	var familyOnce sync.Once
+	// 只有概览页启用家庭云时才派生客户端；开关变化由 SetFamilyEnabled 重置缓存。
+	var familyMu sync.Mutex
 	var familyClient *cloud189.Client
 	familyProvider := func() *cloud189.Client {
-		familyOnce.Do(func() {
-			_, fid := c.SpaceConfig()
-			if fid == "" {
-				if families, err := c.FamilyList(); err == nil && len(families) > 0 {
-					fid = fmt.Sprint(families[0].FamilyID)
-				}
+		if !c.FamilyEnabled() {
+			return nil
+		}
+		familyMu.Lock()
+		defer familyMu.Unlock()
+		if familyClient != nil {
+			return familyClient
+		}
+		_, fid := c.SpaceConfig()
+		if fid == "" {
+			if families, err := c.FamilyList(); err == nil && len(families) > 0 {
+				fid = fmt.Sprint(families[0].FamilyID)
 			}
-			if fid != "" {
-				familyClient = c.ForSpace("family", fid)
-			}
-		})
+		}
+		if fid != "" {
+			familyClient = c.ForSpace("family", fid)
+		}
 		return familyClient
 	}
 	fsys := webdavfs.NewMultiFileSystem(c, familyProvider)
@@ -193,6 +199,15 @@ func webdavCmd(args []string) {
 	}
 	fuseCtl := newFuseController(c)
 	adminSrv.SetFuse(fuseCtl)
+	adminSrv.SetFamilyChangeHook(func(enabled bool) {
+		fsys.SetFamilyEnabled(enabled)
+		familyMu.Lock()
+		familyClient = nil
+		familyMu.Unlock()
+		if !enabled {
+			_ = fuseCtl.FuseUnmountFor("family")
+		}
+	})
 	adminSrv.SetRootChangeHook(func(root string, readOnly bool) {
 		fsys.SetBase(root)
 		fsys.SetReadOnly(readOnly)

@@ -56,6 +56,8 @@ type Config struct {
 
 	// 云空间："" 或 "personal" = 个人云；"family" = 家庭云
 	CloudSpace string `json:"cloud_space,omitempty"`
+	// FamilyEnabled 是否启用家庭云。关闭时隐藏家庭云文件、挂载与 WebDAV 目录。
+	FamilyEnabled bool `json:"family_enabled,omitempty"`
 	// 家庭云 ID（家庭云模式下必填，可从 getFamilyList.action 获取）
 	FamilyID string `json:"family_id,omitempty"`
 

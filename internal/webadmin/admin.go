@@ -43,8 +43,9 @@ type Admin struct {
 	version      string
 	started      time.Time
 	logFile      string
-	fuse         FuseController
-	onRootChange func(root string, readOnly bool)
+	fuse           FuseController
+	onRootChange   func(root string, readOnly bool)
+	onFamilyChange func(enabled bool)
 
 	// 个人云 / 家庭云的独立文件浏览上下文（共享登录态，独立缓存）
 	spaceMu     sync.Mutex
@@ -126,6 +127,9 @@ func (a *Admin) SetFuse(f FuseController) { a.fuse = f }
 
 // SetRootChangeHook 根目录变更后的回调（用于同步 WebDAV 与 FUSE）
 func (a *Admin) SetRootChangeHook(f func(root string, readOnly bool)) { a.onRootChange = f }
+
+// SetFamilyChangeHook 家庭云开关变化后的回调（用于同步 WebDAV 与 FUSE）
+func (a *Admin) SetFamilyChangeHook(f func(enabled bool)) { a.onFamilyChange = f }
 
 // FuseMount 供启动时自动挂载调用
 func (a *Admin) FuseMount(mountPoint string, allowOther bool) error {
@@ -275,6 +279,10 @@ func (a *Admin) Handler() http.Handler {
 func (a *Admin) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Query().Get("space") == "family" && !a.client.FamilyEnabled() {
+			respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
+			return
+		}
 		if !a.checkAdmin(r) {
 			// 不返回 WWW-Authenticate，避免浏览器弹出带用户名的 Basic 认证框
 			respondErr(w, http.StatusUnauthorized, errors.New("需要登录管理页面"))
@@ -349,6 +357,7 @@ func (a *Admin) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"login_type":          info.LoginType,
 		"webdav_user":         webdavUser,
 		"webdav_enabled":      a.client.WebDAVEnabled(),
+		"family_enabled":      a.client.FamilyEnabled(),
 		"file_root":           fileRoot,
 		"file_root_read_only": fileReadOnly,
 		"admin_locked":        a.client.AdminPassword() != "",
@@ -545,6 +554,13 @@ func (a *Admin) apiQuota(w http.ResponseWriter, r *http.Request) {
 // apiSpace 云空间（个人云 / 家庭云）查询与切换
 func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 	space, familyID := a.client.SpaceConfig()
+	if !a.client.FamilyEnabled() {
+		respondOK(w, map[string]interface{}{
+			"space": space, "family_id": familyID,
+			"families": []interface{}{}, "family_enabled": false,
+		})
+		return
+	}
 	if r.Method == http.MethodGet {
 		families, err := a.client.FamilyList()
 		if err != nil {
@@ -555,7 +571,7 @@ func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respondOK(w, map[string]interface{}{
-			"space": space, "family_id": familyID, "families": families,
+			"space": space, "family_id": familyID, "families": families, "family_enabled": true,
 		})
 		return
 	}
@@ -569,6 +585,10 @@ func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.EqualFold(req.Space, "family") && !a.client.FamilyEnabled() {
+		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
 		return
 	}
 	if err := a.client.SetSpace(req.Space, req.FamilyID); err != nil {
@@ -928,6 +948,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 			"webdav_user":         user,
 			"webdav_pass_set":     pass != "",
 			"webdav_enabled":      a.client.WebDAVEnabled(),
+			"family_enabled":      a.client.FamilyEnabled(),
 			"file_root":           fileRoot,
 			"file_root_read_only": fileReadOnly,
 			"admin_locked":        a.client.AdminPassword() != "",
@@ -946,6 +967,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		WebDAVPass      string `json:"webdav_pass"`
 		ClearWebDAVPass bool   `json:"clear_webdav_pass"`
 		WebDAVEnabled   *bool  `json:"webdav_enabled"`
+		FamilyEnabled   *bool  `json:"family_enabled"`
 		AdminPass       string `json:"admin_pass"`
 		ClearAdminPass  bool   `json:"clear_admin_pass"`
 		FileRoot        string `json:"file_root"`
@@ -988,6 +1010,17 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		if a.onRootChange != nil {
 			a.onRootChange(fileRoot, req.FileReadOnly)
 		}
+	case "family":
+		if req.FamilyEnabled != nil {
+			old := a.client.FamilyEnabled()
+			if err := a.client.SetFamilyEnabled(*req.FamilyEnabled); err != nil {
+				respondErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			if a.onFamilyChange != nil && old != *req.FamilyEnabled {
+				a.onFamilyChange(*req.FamilyEnabled)
+			}
+		}
 	case "admin":
 		if req.ClearAdminPass {
 			if err := a.client.SetAdminPassword(""); err != nil {
@@ -1015,6 +1048,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		"webdav_user":         webdavUser,
 		"webdav_protect":      webdavUser != "",
 		"webdav_enabled":      a.client.WebDAVEnabled(),
+		"family_enabled":      a.client.FamilyEnabled(),
 		"file_root":           fileRoot,
 		"file_root_read_only": fileReadOnly,
 	})
@@ -1083,6 +1117,10 @@ func isWritableDir(p string) bool {
 
 func (a *Admin) apiFuse(w http.ResponseWriter, r *http.Request) {
 	space := r.URL.Query().Get("space")
+	if space == "family" && !a.client.FamilyEnabled() {
+		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
+		return
+	}
 	data := map[string]interface{}{}
 	if a.fuse == nil {
 		data["supported"] = false
@@ -1136,6 +1174,10 @@ func (a *Admin) apiFuseMount(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if req.Space == "family" && !a.client.FamilyEnabled() {
+		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
+		return
+	}
 	req.MountPoint = strings.TrimSpace(req.MountPoint)
 	if req.MountPoint == "" {
 		respondErr(w, http.StatusBadRequest, errors.New("请填写挂载点目录"))
@@ -1181,6 +1223,10 @@ func (a *Admin) apiFuseUnmount(w http.ResponseWriter, r *http.Request) {
 		if err := a.client.SetFuseSettings(mp, allow, *req.Auto); err != nil {
 			fmt.Fprintln(os.Stderr, "[admin] save fuse auto:", err)
 		}
+	}
+	if req.Space == "family" && !a.client.FamilyEnabled() {
+		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
+		return
 	}
 	var err error
 	if req.Space == "family" {

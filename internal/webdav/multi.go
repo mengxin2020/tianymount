@@ -32,6 +32,14 @@ func NewMultiFileSystem(personal *cloud189.Client, familyProvider func() *cloud1
 	return &MultiFileSystem{personal: NewFileSystem(personal), familyProvide: familyProvider}
 }
 
+// SetFamilyEnabled 在家庭云开关变化时重置缓存，使下次访问按最新状态重新派生。
+func (m *MultiFileSystem) SetFamilyEnabled(enabled bool) {
+	m.familyMu.Lock()
+	defer m.familyMu.Unlock()
+	m.familyTried = false
+	m.family = nil
+}
+
 func (m *MultiFileSystem) familyFS() *FileSystem {
 	m.familyMu.Lock()
 	defer m.familyMu.Unlock()

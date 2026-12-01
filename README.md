@@ -52,7 +52,9 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
 ```
 
 管理页面：`http://<NAS IP>:8055/_admin`。  
-WebDAV 地址：`http://<NAS IP>:5255`。家庭云在 WebDAV 根目录下以 `/家庭云/` 呈现。
+WebDAV 地址：`http://<NAS IP>:5255`。
+
+家庭云默认关闭。在管理页「概览」中勾选「启用家庭云」后，才会显示家庭云容量、文件面板、FUSE 挂载设置，以及 WebDAV 根目录下的 `/家庭云/`。关闭时会自动卸载家庭云挂载点。
 
 ## 环境变量
 

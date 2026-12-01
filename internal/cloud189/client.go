@@ -358,6 +358,24 @@ func (c *Client) SetWebDAVEnabled(enabled bool) error {
 	return c.cfg.Save()
 }
 
+// FamilyEnabled 当前是否启用家庭云
+func (c *Client) FamilyEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.FamilyEnabled
+}
+
+// SetFamilyEnabled 启用/关闭家庭云。关闭时同时回到个人云上下文。
+func (c *Client) SetFamilyEnabled(enabled bool) error {
+	c.mu.Lock()
+	c.cfg.FamilyEnabled = enabled
+	if !enabled {
+		c.cfg.CloudSpace = ""
+	}
+	c.mu.Unlock()
+	return c.cfg.Save()
+}
+
 // FileSettings 读取统一根目录与只读设置
 func (c *Client) FileSettings() (root string, readOnly bool) {
 	c.mu.RLock()
