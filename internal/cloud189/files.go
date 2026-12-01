@@ -469,6 +469,24 @@ func (c *Client) CapacityAll() (personal, family SpaceUsage, err error) {
 	return
 }
 
+// CapacityPersonal 只读取个人云容量；家庭云关闭时使用，避免解析家庭云信息。
+func (c *Client) CapacityPersonal() (personal SpaceUsage, err error) {
+	if err = c.ensureLogin(); err != nil {
+		return
+	}
+	var resp struct {
+		ResCode int `json:"res_code"`
+		CloudCapacityInfo struct {
+			TotalSize int64 `json:"totalSize"`
+			UsedSize  int64 `json:"usedSize"`
+			FreeSize  int64 `json:"freeSize"`
+		} `json:"cloudCapacityInfo"`
+	}
+	_, err = c.get(APIURL+"/portal/getUserSizeInfo.action", nil, &resp)
+	personal = SpaceUsage{Total: resp.CloudCapacityInfo.TotalSize, Used: resp.CloudCapacityInfo.UsedSize, Free: resp.CloudCapacityInfo.FreeSize}
+	return
+}
+
 func (c *Client) Capacity() (total, used int64, err error) {
 	p, f, err := c.CapacityAll()
 	if c.IsFamily() {

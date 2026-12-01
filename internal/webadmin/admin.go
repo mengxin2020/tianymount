@@ -536,7 +536,13 @@ type opResult struct {
 
 func (a *Admin) apiQuota(w http.ResponseWriter, r *http.Request) {
 	cl := a.clientFor(r)
-	personal, family, err := cl.CapacityAll()
+	var personal, family cloud189.SpaceUsage
+	var err error
+	if a.client.FamilyEnabled() {
+		personal, family, err = cl.CapacityAll()
+	} else {
+		personal, err = cl.CapacityPersonal()
+	}
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err)
 		return
