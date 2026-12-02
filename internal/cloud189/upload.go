@@ -24,45 +24,6 @@ type UploadResult struct {
 	Uploaded int64
 }
 
-// Upload 上传文件到指定目录，自动先尝试秒传
-// r: 文件内容；size: 文件大小；name: 文件名；dstDirID: 目标目录 ID
-func (c *Client) Upload(r io.Reader, size int64, name, dstDirID string, overwrite bool) (*UploadResult, error) {
-	if err := c.ensureLogin(); err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, errors.New("nil reader")
-	}
-
-	tmpDir := os.TempDir()
-	if v := os.Getenv("CLOUDMOUNT_TMPDIR"); v != "" {
-		tmpDir = v
-	} else if v := os.Getenv("TIANYI_TMPDIR"); v != "" {
-		tmpDir = v
-	}
-	tmp, err := os.CreateTemp(tmpDir, "cloudmount-upload-*")
-	if err != nil {
-		return nil, err
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
-
-	written, err := io.Copy(tmp, r)
-	if err != nil {
-		return nil, err
-	}
-	if written != size {
-		return nil, fmt.Errorf("size mismatch: read %d, expected %d", written, size)
-	}
-	if err := tmp.Sync(); err != nil {
-		return nil, err
-	}
-	return c.UploadFromPath(tmpPath, name, dstDirID, overwrite)
-}
-
 // casSliceSize 天翼 CAS 分片大小规则（对齐 OpenList/pkg/torrent.CASSliceSize）
 func casSliceSize(size int64) int64 {
 	const def = int64(10 * 1024 * 1024)

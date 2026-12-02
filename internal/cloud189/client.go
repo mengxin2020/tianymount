@@ -398,49 +398,6 @@ func (c *Client) SetPathSettings(fileRoot string, readOnly bool) error {
 	return c.cfg.Save()
 }
 
-// StorageConfigs 读取第三方网盘配置
-func (c *Client) StorageConfigs() []StorageConfig {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]StorageConfig, len(c.cfg.Stores))
-	copy(out, c.cfg.Stores)
-	return out
-}
-
-// SaveStorageConfigs 保存第三方网盘配置
-func (c *Client) SaveStorageConfigs(list []StorageConfig) error {
-	c.mu.Lock()
-	c.cfg.Stores = list
-	c.mu.Unlock()
-	return c.cfg.Save()
-}
-
-// SetStoreReadOnly 设置某个第三方网盘的只读保护
-func (c *Client) SetStoreReadOnly(id string, ro bool) error {
-	c.mu.Lock()
-	for i := range c.cfg.Stores {
-		if c.cfg.Stores[i].ID == id {
-			c.cfg.Stores[i].ReadOnly = ro
-		}
-	}
-	c.mu.Unlock()
-	return c.cfg.Save()
-}
-
-// SetStoreFuse 保存某个第三方网盘的 FUSE 挂载设置
-func (c *Client) SetStoreFuse(id, mountPoint string, allowOther, auto bool) error {
-	c.mu.Lock()
-	for i := range c.cfg.Stores {
-		if c.cfg.Stores[i].ID == id {
-			c.cfg.Stores[i].FuseMountPoint = mountPoint
-			c.cfg.Stores[i].FuseAllowOther = allowOther
-			c.cfg.Stores[i].FuseAuto = auto
-		}
-	}
-	c.mu.Unlock()
-	return c.cfg.Save()
-}
-
 // FuseSettings 读取 FUSE 挂载配置
 func (c *Client) FuseSettings() (mountPoint string, allowOther, auto bool) {
 	c.mu.RLock()
@@ -959,9 +916,10 @@ func (c *Client) PasswordLogin(username, password, vcode string) error {
 	if loginResp.ToUrl == "" {
 		return errors.New("login failed: no toUrl")
 	}
+	// 密码只用于换取 token，不持久化；token 失效后提示用户重新登录。
 	c.cfg.LoginType = "password"
-	c.cfg.Username = username
-	c.cfg.Password = password
+	c.cfg.Username = ""
+	c.cfg.Password = ""
 	_ = c.cfg.Save()
 	return c.getSessionByRedirectURL(loginResp.ToUrl)
 }

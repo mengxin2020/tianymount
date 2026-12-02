@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -61,9 +62,6 @@ type Config struct {
 	// 家庭云 ID（家庭云模式下必填，可从 getFamilyList.action 获取）
 	FamilyID string `json:"family_id,omitempty"`
 
-	// 第三方网盘（通过 OpenList 驱动接入）
-	Stores []StorageConfig `json:"stores,omitempty"`
-
 	// FUSE 挂载配置（网页端管理）
 	FuseMountPoint string `json:"fuse_mount_point,omitempty"`
 	FuseAllowOther bool   `json:"fuse_allow_other,omitempty"`
@@ -77,46 +75,29 @@ type Config struct {
 // 配置文件写入锁。放在包级别而不是 Config 内，避免 ForSpace 复制配置时复制 mutex。
 var configSaveMu sync.Mutex
 
-// StorageConfig 一个第三方网盘配置
-type StorageConfig struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Driver   string `json:"driver"`
-	Addition string `json:"addition"`
-	Enabled  bool   `json:"enabled"`
-	// 该网盘对外暴露的根目录（网盘内路径，空表示网盘根目录）
-	RootPath string `json:"root_path,omitempty"`
-	// 该网盘只读保护
-	ReadOnly bool `json:"read_only,omitempty"`
-	// 该网盘的 FUSE 挂载设置
-	FuseMountPoint string `json:"fuse_mount_point,omitempty"`
-	FuseAllowOther bool   `json:"fuse_allow_other,omitempty"`
-	FuseAuto       bool   `json:"fuse_auto,omitempty"`
-}
-
 func ConfigPath() string {
-	if p := os.Getenv("CLOUDMOUNT_CONFIG"); p != "" {
+	if p := os.Getenv("TIANYI_CONFIG"); p != "" {
 		return p
 	}
-	// 兼容旧环境变量
-	if p := os.Getenv("TIANYI_CONFIG"); p != "" {
+	// 兼容 cloudmount 时期的环境变量
+	if p := os.Getenv("CLOUDMOUNT_CONFIG"); p != "" {
 		return p
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "cloudmount.json"
+		return "tianyi-mount.json"
 	}
-	return filepath.Join(home, ".cloudmount.json")
+	return filepath.Join(home, ".tianyi-mount.json")
 }
 
-// legacyConfigPaths 旧版本（tianymount）的配置文件位置
+// legacyConfigPaths 旧版本（cloudmount）的配置文件位置
 func legacyConfigPaths() []string {
 	out := make([]string, 0, 2)
 	if v := os.Getenv("TRIM_PKGVAR"); v != "" {
 		out = append(out, filepath.Join(filepath.Dir(v), "tianymount", "tianyi-mount.json"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		out = append(out, filepath.Join(home, ".tianyi-mount.json"))
+		out = append(out, filepath.Join(home, ".cloudmount.json"))
 	}
 	return out
 }
@@ -135,6 +116,7 @@ func LoadConfig() (*Config, error) {
 					var c Config
 					if json.Unmarshal(old, &c) == nil {
 						_ = os.WriteFile(p, old, 0600)
+						stripPlainPassword(&c)
 						return &c, nil
 					}
 				}
@@ -147,7 +129,19 @@ func LoadConfig() (*Config, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", p, err)
 	}
+	stripPlainPassword(&c)
 	return &c, nil
+}
+
+// stripPlainPassword 清除历史版本明文保存的账号密码。
+// 密码只用于换取 token，换取完成后不需要继续落盘。
+func stripPlainPassword(c *Config) {
+	if c.Username == "" && c.Password == "" {
+		return
+	}
+	c.Username = ""
+	c.Password = ""
+	_ = c.Save()
 }
 
 func (c *Config) Save() error {
@@ -330,6 +324,34 @@ type Object interface {
 	GetSize() int64
 	IsDir() bool
 	GetModifyTime() string
+}
+
+// ParseModifyTime 解析天翼云返回的 lastOpTime。
+// 服务端可能返回 "YYYY-MM-DD HH:MM:SS +08"、RFC3339、纯时间戳等格式；
+// 无法识别时回退为当前时间，避免同步工具误判为远古文件。
+func ParseModifyTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Now()
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05 -07",
+		"2006-01-02 15:04:05 -0700",
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t
+		}
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n > 1e12 {
+			n /= 1000
+		}
+		return time.Unix(n, 0)
+	}
+	return time.Now()
 }
 
 type FileListAO struct {

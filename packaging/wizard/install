@@ -4,21 +4,28 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "安装并启动后：网页管理端 http://<NAS的IP>:8055/_admin ；WebDAV 地址 http://<NAS的IP>:5255 。在管理端用天翼云盘 App 扫码登录，然后在飞牛文件管理器中添加 WebDAV 远程存储。"
+                "helpText": "安全提示：WebDAV 端口 5255 与管理端 8055 默认监听所有网卡，且使用 HTTP。请仅在可信内网使用，不要直接暴露到公网。安装并启动后：网页管理端 http://<NAS的IP>:8055/_admin ；WebDAV 地址 http://<NAS的IP>:5255 。在管理端用天翼云盘 App 扫码登录，然后在飞牛文件管理器中添加 WebDAV 远程存储。"
             },
             {
                 "type": "text",
                 "field": "wizard_webdav_user",
                 "label": "WebDAV 用户名",
-                "initValue": "admin",
-                "helpText": "默认 admin；留空表示不启用认证"
+                "initValue": "",
+                "helpText": "请自定义用户名；留空表示不启用认证，仅限可信内网使用"
             },
             {
                 "type": "password",
                 "field": "wizard_webdav_pass",
                 "label": "WebDAV 密码",
-                "initValue": "admin123",
-                "helpText": "默认 admin123；建议安装后修改；留空表示不启用认证"
+                "initValue": "",
+                "helpText": "请自定义强密码；留空表示不启用认证，仅限可信内网使用"
+            },
+            {
+                "type": "password",
+                "field": "wizard_admin_pass",
+                "label": "管理端密码",
+                "initValue": "",
+                "helpText": "强烈建议设置；留空时 8055 管理页无认证，局域网内任何设备都可控制挂载和文件管理"
             }
         ]
     }

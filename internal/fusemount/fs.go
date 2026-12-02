@@ -27,6 +27,7 @@ type node struct {
 	name   string
 	isDir  bool
 	size   int64
+	mtime  time.Time
 	path   string
 }
 
@@ -109,7 +110,11 @@ func inoOf(id string) uint64 {
 func (n *node) fillAttr(a *fuse.Attr) {
 	a.Mode = n.mode()
 	a.Size = uint64(n.size)
-	a.Mtime = uint64(time.Now().Unix())
+	mtime := n.mtime
+	if mtime.IsZero() {
+		mtime = time.Now()
+	}
+	a.Mtime = uint64(mtime.Unix())
 	a.Ino = inoOf(n.id)
 }
 
@@ -175,7 +180,8 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	}
 	child := &node{
 		client: n.client, id: found.GetID(), name: name,
-		isDir: found.IsDir(), size: found.GetSize(), path: childPathOf(n, name),
+		isDir: found.IsDir(), size: found.GetSize(),
+		mtime: cloud189.ParseModifyTime(found.GetModifyTime()), path: childPathOf(n, name),
 	}
 	child.fillAttr(&out.Attr)
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
@@ -202,12 +208,13 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		}
 		child := &node{
 			client: n.client, id: obj.GetID(), name: name,
-			isDir: obj.IsDir(), size: obj.GetSize(), path: childPathOf(n, name),
+			isDir: obj.IsDir(), size: obj.GetSize(),
+			mtime: cloud189.ParseModifyTime(obj.GetModifyTime()), path: childPathOf(n, name),
 		}
 		inode := n.GetChild(name)
 		if inode != nil {
 			if old, ok := inode.Operations().(*node); ok {
-				old.id, old.size, old.isDir, old.path = child.id, child.size, child.isDir, child.path
+				old.id, old.size, old.isDir, old.mtime, old.path = child.id, child.size, child.isDir, child.mtime, child.path
 			}
 		} else {
 			inode = n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)})
@@ -294,7 +301,7 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	if err != nil {
 		return nil, syscall.EIO
 	}
-	child := &node{client: n.client, id: obj.GetID(), name: name, isDir: true, path: childPath}
+	child := &node{client: n.client, id: obj.GetID(), name: name, isDir: true, mtime: cloud189.ParseModifyTime(obj.GetModifyTime()), path: childPath}
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
 }
 

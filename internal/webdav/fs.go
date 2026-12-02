@@ -575,7 +575,7 @@ func (fi *fileInfo) Mode() os.FileMode {
 	}
 	return 0644
 }
-func (fi *fileInfo) ModTime() time.Time { return time.Now() }
+func (fi *fileInfo) ModTime() time.Time { return cloud189.ParseModifyTime(fi.obj.GetModifyTime()) }
 func (fi *fileInfo) IsDir() bool        { return fi.obj.IsDir() }
 func (fi *fileInfo) Sys() interface{}   { return nil }
 

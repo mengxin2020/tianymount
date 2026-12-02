@@ -59,10 +59,11 @@ func usage() {
   tianyi-mount ls [path]                      列出目录内容
 
 通用环境变量:
-  TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）
   TIANYI_TMPDIR    上传临时目录
   TIANYI_USER      WebDAV 用户名
-  TIANYI_PASS      WebDAV 密码`)
+  TIANYI_PASS      WebDAV 密码
+  TIANYI_ADMIN_PASS 管理端密码（仅首次写入配置）
+  TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）`)
 }
 
 func newClient() *cloud189.Client {
@@ -75,6 +76,12 @@ func newClient() *cloud189.Client {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		os.Exit(1)
+	}
+	// FPK 安装向导写入的管理端密码通过环境变量注入；只在配置中为空时生效。
+	if p := os.Getenv("TIANYI_ADMIN_PASS"); p != "" && c.AdminPassword() == "" {
+		if err := c.SetAdminPassword(p); err != nil {
+			fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
+		}
 	}
 	return c
 }

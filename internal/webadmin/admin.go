@@ -12,6 +12,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -288,11 +289,22 @@ func (a *Admin) guard(h http.HandlerFunc) http.HandlerFunc {
 			respondErr(w, http.StatusUnauthorized, errors.New("需要登录管理页面"))
 			return
 		}
-		// 简单 CSRF 防护：写操作必须带自定义头
+		// CSRF 防护：写操作必须带自定义头，且 Origin/Referer（若存在）必须与当前 Host 一致
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			if r.Header.Get("X-Requested-With") != "tianyi-admin" {
 				respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
 				return
+			}
+			for _, header := range []string{"Origin", "Referer"} {
+				value := r.Header.Get(header)
+				if value == "" {
+					continue
+				}
+				u, err := url.Parse(value)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
+					return
+				}
 			}
 		}
 		h(w, r)
@@ -307,6 +319,17 @@ func (a *Admin) csrfOnly(h http.HandlerFunc) http.HandlerFunc {
 			if r.Header.Get("X-Requested-With") != "tianyi-admin" {
 				respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
 				return
+			}
+			for _, header := range []string{"Origin", "Referer"} {
+				value := r.Header.Get(header)
+				if value == "" {
+					continue
+				}
+				u, err := url.Parse(value)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
+					return
+				}
 			}
 		}
 		h(w, r)

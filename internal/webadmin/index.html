@@ -256,6 +256,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
 <main>
   <!-- 概览 -->
   <section class="tab-panel" id="tab-overview">
+    <div class="notice" id="securityNotice" hidden style="margin-bottom:12px"></div>
     <div class="grid">
       <div class="card" id="loginCard" hidden>
         <div class="card-head">
@@ -442,8 +443,6 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       </form>
     </div>
 
-    <div class="card"><p class="hint" style="margin:0">挂载、云盘根目录与只读保护已移到「文件」页工具栏。</p></div>
-
     <div class="card">
       <div class="card-head"><h2>运行信息</h2></div>
       <div class="kv" id="settingsInfo"></div>
@@ -626,6 +625,14 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       else setPill('未登录', '');
     }
 
+    var securityNotice = $('#securityNotice');
+    if (securityNotice) {
+      var unprotected = [];
+      if (d.admin_locked === false) unprotected.push('管理端未设置密码');
+      if (!d.webdav_user) unprotected.push('WebDAV 未启用认证');
+      securityNotice.hidden = unprotected.length === 0;
+      securityNotice.textContent = '安全提醒：' + unprotected.join('、') + '。请仅在可信内网使用，并尽快在设置页启用认证。';
+    }
     $('#davState').textContent = d.webdav_enabled === false ? '已关闭' : '运行中';
     $('#davState').style.color = d.webdav_enabled === false ? 'var(--danger)' : '';
     $('#davUser').textContent = d.webdav_user ? d.webdav_user : '未启用认证（任何人可访问）';

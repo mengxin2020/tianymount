@@ -17,15 +17,18 @@ case "${1:-}" in
         [ -n "${TY_BIN}" ] || ty_fail "找不到应用二进制，请卸载后重新安装"
         if ty_status; then exit 0; fi
         mkdir -p "${TRIM_PKGVAR:-/tmp}" "${TRIM_PKGTMP:-/tmp}"
-        ARGS="webdav -addr :${ADMIN_PORT} -dav-addr :${DAV_PORT}"
+        ARGS=(webdav -addr ":${ADMIN_PORT}" -dav-addr ":${DAV_PORT}")
+        LOG_ARGS=("webdav" "-addr" ":${ADMIN_PORT}" "-dav-addr" ":${DAV_PORT}")
         if [ -n "${WEBDAV_USER:-}" ]; then
-            ARGS="${ARGS} -user ${WEBDAV_USER} -pass ${WEBDAV_PASS:-}"
+            ARGS+=(-user "${WEBDAV_USER}" -pass "${WEBDAV_PASS:-}")
+            LOG_ARGS+=(-user "${WEBDAV_USER}" -pass '******')
         fi
-        echo "$(date '+%F %T') Starting: ${TY_BIN} ${ARGS}" >> "${TY_LOG}"
+        echo "$(date '+%F %T') Starting: ${TY_BIN} ${LOG_ARGS[*]}" >> "${TY_LOG}"
         TIANYI_CONFIG="${TRIM_PKGVAR:-/tmp}/tianyi-mount.json" \
         TIANYI_TMPDIR="${TRIM_PKGTMP:-/tmp}" \
         TIANYI_LOG="${TY_LOG}" \
-        nohup "${TY_BIN}" ${ARGS} >> "${TY_LOG}" 2>&1 &
+        TIANYI_ADMIN_PASS="${ADMIN_PASS:-}" \
+        nohup "${TY_BIN}" "${ARGS[@]}" >> "${TY_LOG}" 2>&1 &
         printf "%s" "$!" > "${TY_PID}"
         sleep 2
         ty_status || ty_fail "启动失败，日志：${TY_LOG}"

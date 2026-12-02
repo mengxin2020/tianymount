@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPartSize(t *testing.T) {
@@ -81,5 +82,39 @@ func TestRespErr(t *testing.T) {
 	e.ResMessage = "token invalid"
 	if !e.HasError() || e.ErrorText() != "token invalid" {
 		t.Fatalf("unexpected error: %+v", e)
+	}
+}
+
+func TestParseModifyTime(t *testing.T) {
+	got := ParseModifyTime("2026-12-01 18:30:00 +08")
+	want := time.Date(2026, 12, 1, 18, 30, 0, 0, time.FixedZone("", 8*60*60))
+	if !got.Equal(want) {
+		t.Fatalf("ParseModifyTime = %s, want %s", got, want)
+	}
+	if got := ParseModifyTime("1764580200"); got.Unix() != 1764580200 {
+		t.Fatalf("unix timestamp parse = %d", got.Unix())
+	}
+	if got := ParseModifyTime(""); got.IsZero() {
+		t.Fatal("empty time should fall back to now")
+	}
+}
+
+func TestLoadConfigStripsPlainPassword(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	t.Setenv("TIANYI_CONFIG", p)
+	data := `{"username":"13800000000","password":"secret","access_token":"at"}`
+	if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Username != "" || c.Password != "" {
+		t.Fatalf("plain credentials were not stripped: %+v", c)
+	}
+	if c.AccessToken != "at" {
+		t.Fatal("access token lost during migration")
 	}
 }
