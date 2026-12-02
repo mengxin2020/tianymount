@@ -61,8 +61,6 @@ func (a *Admin) setAuthCookie(w http.ResponseWriter, r *http.Request, pass strin
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Expires:  time.Now().Add(adminCookieTTL),
-		MaxAge:   int(adminCookieTTL.Seconds()),
 		Secure:   r.TLS != nil,
 	})
 }
