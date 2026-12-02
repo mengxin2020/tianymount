@@ -202,20 +202,30 @@ func webdavCmd(args []string) {
 			return nil
 		}
 		familyMu.Lock()
-		defer familyMu.Unlock()
 		if familyClient != nil {
-			return familyClient
+			c := familyClient
+			familyMu.Unlock()
+			return c
 		}
+		familyMu.Unlock()
+		// 网络调用必须在锁外：否则 FamilyList 慢响应会阻塞所有 WebDAV 请求
 		_, fid := c.SpaceConfig()
 		if fid == "" {
 			if families, err := c.FamilyList(); err == nil && len(families) > 0 {
 				fid = fmt.Sprint(families[0].FamilyID)
 			}
 		}
-		if fid != "" {
-			familyClient = c.ForSpace("family", fid)
+		if fid == "" {
+			return nil
 		}
-		return familyClient
+		cli := c.ForSpace("family", fid)
+		familyMu.Lock()
+		if familyClient == nil {
+			familyClient = cli
+		}
+		result := familyClient
+		familyMu.Unlock()
+		return result
 	}
 	fsys := webdavfs.NewMultiFileSystem(c, familyProvider)
 	initRoot, initReadOnly := c.FileSettings()
@@ -301,12 +311,10 @@ func webdavCmd(args []string) {
 	// 8055：只提供网页管理端（/_admin），非 /_admin 一律 404；不做来源限制
 	adminHandler := adminSrv.Wrap(http.NotFoundHandler())
 	adminHTTP := &http.Server{Addr: *addr,
-		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second,
-		ReadTimeout: 70 * time.Second}
+		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second}
 
 	// 5255：只提供 WebDAV，管理页路径不可达
 	davHTTP := &http.Server{Addr: *davAddr, ReadHeaderTimeout: 30 * time.Second,
-		ReadTimeout: 70 * time.Second,
 		Handler: accessLog(logKindDAV, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/_admin") {
 				http.NotFound(w, r)

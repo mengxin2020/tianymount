@@ -162,3 +162,43 @@ func TestPrefetchStopsAfterClose(t *testing.T) {
 		t.Fatalf("chunks populated after close: %d", len(f.chunks))
 	}
 }
+
+func TestPathCachePrefixAndGeneration(t *testing.T) {
+	personal := "personal\x00"
+	family := "family:123\x00"
+	cases := []struct {
+		key    string
+		prefix string
+	}{
+		{personal + "\x00" + "nas/视频/a.mp4", personal + "\x00"},
+		{family + "\x00" + "a.mp4", family + "\x00"},
+		{personal + "\x00" + "a.mp4", personal + "\x00"},
+	}
+	for _, c := range cases {
+		if got := prefixOfKey(c.key); got != c.prefix {
+			t.Fatalf("prefixOfKey(%q) = %q, want %q", c.key, got, c.prefix)
+		}
+	}
+	// 不同空间的代次互不影响
+	p1, p2 := personal+"\x00", family+"\x00"
+	g1, g2 := genOf(p1), genOf(p2)
+	bumpGen(p1)
+	if genOf(p1) != g1+1 || genOf(p2) != g2 {
+		t.Fatal("generation should be per-prefix")
+	}
+}
+
+func TestStorePathCacheAtRespectsGeneration(t *testing.T) {
+	key := "personal\x00\x00test.txt"
+	gen := genOf(prefixOfKey(key))
+	storePathCacheAt(key, cachedObject{id: "old"}, gen)
+	if _, ok := loadPathCache(key); !ok {
+		t.Fatal("fresh entry should be readable")
+	}
+	bumpGen(prefixOfKey(key))
+	storePathCacheAt(key, cachedObject{id: "stale"}, gen)
+	v, ok := loadPathCache(key)
+	if ok && v.id == "stale" {
+		t.Fatal("stale in-flight result must not be stored after invalidation")
+	}
+}

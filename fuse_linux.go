@@ -41,16 +41,26 @@ type multiFuse struct {
 func (m *multiFuse) mgr(space string) *fusemount.Manager {
 	if space == "family" {
 		m.familyMu.Lock()
-		defer m.familyMu.Unlock()
-		if m.family == nil {
-			mp, _ := m.client.FamilyFuseSettings()
-			if mp == "" {
-				mp = "/vol1/1000/家庭云"
-			}
-			famCLI := m.client.ForSpace("family", m.familyID())
-			m.family = fusemount.NewManager(famCLI, mp)
+		if m.family != nil {
+			fam := m.family
+			m.familyMu.Unlock()
+			return fam
 		}
-		return m.family
+		m.familyMu.Unlock()
+		// familyID() 可能触发 FamilyList 网络调用，必须在锁外执行
+		mp, _ := m.client.FamilyFuseSettings()
+		if mp == "" {
+			mp = "/vol1/1000/家庭云"
+		}
+		famCLI := m.client.ForSpace("family", m.familyID())
+		fam := fusemount.NewManager(famCLI, mp)
+		m.familyMu.Lock()
+		if m.family == nil {
+			m.family = fam
+		}
+		result := m.family
+		m.familyMu.Unlock()
+		return result
 	}
 	return m.personal
 }

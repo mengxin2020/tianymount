@@ -95,6 +95,7 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 
 		a.mu.Lock()
 		// 代次变化说明用户已改用其他登录方式或主动退出，旧结果一律丢弃
+		needReset := false
 		if a.loginGen == gen {
 			if err != nil {
 				a.status = "error"
@@ -102,7 +103,7 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 			} else {
 				a.status = "success"
 				a.errMsg = ""
-				a.ResetSpaceClients()
+				needReset = true
 			}
 			a.qrPNG = nil
 		}
@@ -110,6 +111,11 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 			a.qrCancel = nil
 		}
 		a.mu.Unlock()
+		// ResetSpaceClients 可能触发 FUSE 卸载（等待挂载中状态，最长 5s），
+		// 必须在锁外调用，否则所有 API 在 QR 成功瞬间被阻塞。
+		if needReset {
+			a.ResetSpaceClients()
+		}
 		cancel()
 	}()
 
@@ -302,27 +308,23 @@ func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
 		return
 	}
-	if err := a.client.SetSpace(req.Space, req.FamilyID); err != nil {
+	// 不再切换主客户端的全局空间：个人云 WebDAV/FUSE 直接持有主客户端，
+	// 若把它的 CloudSpace 改成 family，个人云整棵树会被家庭云取代。
+	// 这里只记录管理端默认浏览的家庭 ID，家庭云始终通过 ForSpace 派生客户端访问。
+	fid := ""
+	if strings.EqualFold(req.Space, "family") {
+		fid = strings.TrimSpace(req.FamilyID)
+	}
+	if err := a.client.SetFamilyID(fid); err != nil {
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
 	// 家庭 ID 变了必须重置 WebDAV/FUSE 的家庭云上下文，否则仍服务旧家庭的数据
 	a.ResetSpaceClients()
-	// 原根目录（如个人云的 nas）在新空间通常不存在，自动清空以免整个空间无法浏览
-	root, readOnly := a.client.FileSettings()
-	rootCleared := false
-	if root != "" {
-		if _, err := a.client.GetByPath(root); err != nil {
-			_ = a.client.SetPathSettings("", readOnly)
-			rootCleared = true
-			if a.onRootChange != nil {
-				a.onRootChange("", readOnly)
-			}
-		}
+	// 返回实际生效的空间：主客户端始终是个人云，家庭云仅通过 family_id 选择
+	space = "personal"
+	if fid != "" {
+		space = "family"
 	}
-	msg := "已切换云空间"
-	if rootCleared {
-		msg = "已切换云空间，原根目录在新空间不存在，已重置为整个云盘"
-	}
-	respondOK(w, map[string]interface{}{"space": req.Space, "family_id": req.FamilyID, "msg": msg, "root_cleared": rootCleared})
+	respondOK(w, map[string]interface{}{"space": space, "family_id": fid, "msg": "已更新浏览空间"})
 }

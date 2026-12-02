@@ -545,8 +545,14 @@ func (c *Client) Rename(path, newName string) error {
 	return err
 }
 
-// Move 移动文件/文件夹到目标目录
+// Move 移动文件/文件夹到目标目录，保留原文件名
 func (c *Client) Move(srcPath, dstDirPath string) error {
+	return c.MoveTo(srcPath, dstDirPath, "")
+}
+
+// MoveTo 移动文件/文件夹到目标目录并可指定新文件名。
+// newName 为空时保留源文件名；跨目录改名必须传新名，否则目标文件名会丢失。
+func (c *Client) MoveTo(srcPath, dstDirPath, newName string) error {
 	obj, err := c.GetByPath(srcPath)
 	if err != nil {
 		return err
@@ -555,7 +561,11 @@ func (c *Client) Move(srcPath, dstDirPath string) error {
 	if err != nil {
 		return err
 	}
-	item := batchTaskItem{FileID: obj.GetID(), FileName: obj.GetName()}
+	name := obj.GetName()
+	if newName != "" {
+		name = newName
+	}
+	item := batchTaskItem{FileID: obj.GetID(), FileName: name}
 	if obj.IsDir() {
 		item.IsFolder = 1
 	}

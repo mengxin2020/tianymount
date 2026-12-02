@@ -178,10 +178,23 @@ type cachedObject struct {
 	gen        uint64
 }
 
-func storePathCache(key string, v cachedObject) {
+// storePathCacheAt 只在代次未变化时写入，避免写操作期间的 in-flight 结果回填旧数据。
+// gen 必须是读取数据时捕获的代次。
+func storePathCacheAt(key string, v cachedObject, gen uint64) {
+	if genOf(prefixOfKey(key)) != gen {
+		return
+	}
 	v.at = time.Now()
-	v.gen = genOf(prefixOfKey(key))
+	v.gen = gen
 	pathCache.Store(key, v)
+}
+
+// storePathCache 用于数据刚刚从 API 取回、无需代次校验的场景。
+func storePathCache(key string, v cachedObject) {
+	storePathCacheAt(key, v, genOf(prefixOfKey(key)))
+	if _, ok := pathCache.Load(key); !ok {
+		return
+	}
 	// 每 64 次写入遍历一次，清过期项并检查容量；整体失效而非维护易漂移的计数器
 	if atomic.AddUint32(&pathCacheWrites, 1)%64 != 0 {
 		return
@@ -331,6 +344,7 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 	if err != nil {
 		return nil, err
 	}
+	captureGen := genOf(fs.spaceKey() + fs.Base() + "\x00")
 	parentID := root.GetID()
 	parts := strings.Split(name, "/")
 	var obj cloud189.Object
@@ -358,7 +372,7 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 		}
 		obj = found
 		parentID = found.GetID()
-		storePathCache(fs.cacheKey(strings.Join(parts[:i+1], "/")), cacheOf(found))
+		storePathCacheAt(fs.cacheKey(strings.Join(parts[:i+1], "/")), cacheOf(found), captureGen)
 	}
 	if obj != nil {
 		return obj, nil
@@ -791,6 +805,9 @@ func (d *dirFile) Stat() (os.FileInfo, error)                   { return &fileIn
 
 func (d *dirFile) Readdir(count int) ([]os.FileInfo, error) {
 	if d.ents == nil {
+		// 必须在 cachedDirList（可能发起网络请求）之前捕获代次：
+		// 若请求期间发生写操作，旧 objs 不应回填 pathCache。
+		captureGen := genOf(d.fs.spaceKey() + d.fs.Base() + "\x00")
 		objs, err := d.fs.cachedDirList(d.obj.GetID())
 		if err != nil {
 			return nil, err
@@ -802,7 +819,7 @@ func (d *dirFile) Readdir(count int) ([]os.FileInfo, error) {
 			if d.name != "" && d.name != "." {
 				childName = path.Join(d.name, childName)
 			}
-			storePathCache(d.fs.cacheKey(childName), cacheOf(o))
+			storePathCacheAt(d.fs.cacheKey(childName), cacheOf(o), captureGen)
 		}
 	}
 	if count <= 0 {
@@ -848,7 +865,7 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 	if path.Dir(oldName) == path.Dir(newName) {
 		return fs.client.Rename(fs.abs(oldName), path.Base(newName))
 	}
-	return fs.client.Move(fs.abs(oldName), fs.abs(path.Dir(newName)))
+	return fs.client.MoveTo(fs.abs(oldName), fs.abs(path.Dir(newName)), path.Base(newName))
 }
 
 // Stat 获取文件信息

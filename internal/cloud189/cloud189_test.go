@@ -332,6 +332,9 @@ func TestSafeDownloadRedirectRejectsPrivateAddress(t *testing.T) {
 }
 
 func TestRequestSessionRefreshIsBounded(t *testing.T) {
+	// New(&Config{...}) 会写 UserFinger 并落盘；必须隔离到临时配置，
+	// 否则会覆盖用户真实的 ~/.tianyi-mount.json（丢失登录态）。
+	t.Setenv("TIANYI_CONFIG", filepath.Join(t.TempDir(), "config.json"))
 	oldAPI := APIURL
 	defer func() { APIURL = oldAPI }()
 	var calls int
@@ -356,5 +359,68 @@ func TestRequestSessionRefreshIsBounded(t *testing.T) {
 	}
 	if calls > 20 {
 		t.Fatalf("too many refresh attempts: %d", calls)
+	}
+}
+
+func TestRefreshSessionRejectsStaleLogin(t *testing.T) {
+	t.Setenv("TIANYI_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	oldAPI := APIURL
+	defer func() { APIURL = oldAPI }()
+	// 请求进入后、返回响应前切换账号（epoch 变化），旧响应不得写回 token。
+	switched := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getSessionForPC.action") {
+			close(switched)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"res_code":0,"sessionKey":"new-key","sessionSecret":"new-secret0123456789","userId":"old-user"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":0,"accessToken":"new-at"}`))
+	}))
+	defer srv.Close()
+	APIURL = srv.URL
+
+	c, err := New(&Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.applyToken(TokenInfo{AccessToken: "at", RefreshToken: "rt"})
+	done := make(chan error, 1)
+	go func() { done <- c.RefreshSession() }()
+	<-switched
+	// 请求在途期间退出登录（递增 epoch 并清空 token）
+	c.newLoginEpoch()
+	c.applyToken(TokenInfo{})
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("stale refresh should be rejected")
+	}
+	snap := c.tokenSnapshot()
+	if snap.SessionKey != "" || snap.UserID != "" {
+		t.Fatalf("stale session written back: %+v", snap)
+	}
+}
+
+func TestSaveTokensUsesRootConfig(t *testing.T) {
+	t.Setenv("TIANYI_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	c, err := New(&Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived := c.ForSpace("family", "family-1")
+	if derived.rootCfg != c.rootCfg {
+		t.Fatal("derived client must share root config")
+	}
+	c.applyToken(TokenInfo{AccessToken: "at-new", RefreshToken: "rt-new"})
+	derived.saveTokens()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccessToken != "at-new" || cfg.CloudSpace == "family" {
+		t.Fatalf("root config polluted: %+v", cfg)
 	}
 }

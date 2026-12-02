@@ -59,6 +59,12 @@ func (c *Client) validLoginEpoch(e uint64) bool {
 	return e == c.loginEpoch
 }
 
+func (c *Client) currentLoginEpoch() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.loginEpoch
+}
+
 // applyTokenIfEpoch 在**同一把锁内**校验代次并写入 token，
 // 消除"校验后、写入前"被新登录抢占的 TOCTOU 窗口。
 func (c *Client) applyTokenIfEpoch(e uint64, token TokenInfo) bool {
@@ -456,6 +462,9 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 
 // Logout 清除本地登录态（不影响云端其他设备）
 func (c *Client) Logout() error {
+	// 先递增代次：在途的 refresh / 扫码响应发现代次变化后丢弃结果，
+	// 避免退出后旧 token 被重新写入。
+	c.newLoginEpoch()
 	c.mu.Lock()
 	if c.token != nil {
 		*c.token = TokenInfo{}
@@ -523,6 +532,17 @@ func (c *Client) FamilyEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.cfg.FamilyEnabled
+}
+
+// SetFamilyID 设置管理端默认浏览的家庭 ID，不改变主客户端的全局空间。
+// 主客户端始终是个人云上下文（WebDAV/FUSE 的个人云根依赖这一点）；
+// 家庭云通过 ForSpace("family", fid) 派生独立客户端访问。
+func (c *Client) SetFamilyID(fid string) error {
+	c.mu.Lock()
+	c.cfg.FamilyID = fid
+	err := c.cfg.Save()
+	c.mu.Unlock()
+	return err
 }
 
 // SetFamilyEnabled 启用/关闭家庭云。关闭时同时回到个人云上下文。
@@ -635,6 +655,10 @@ func (c *Client) refreshSession(depth int) error {
 	if at == "" {
 		return errors.New("no access token")
 	}
+	// 捕获发起时的代次与 accessToken：网络请求期间若退出/换账号，
+	// 响应回来后不得把旧账号身份写回共享 token。
+	epoch := c.currentLoginEpoch()
+	issuedAt := at
 	var resp TokenInfo
 	var erron RespErr
 	var err error
@@ -663,8 +687,12 @@ func (c *Client) refreshSession(depth int) error {
 		return errors.New(resp.ResMessage)
 	}
 	// 函数开头已保证 token 非空（否则 at=="" 提前返回）；原地更新以维持
-	// ForSpace 派生客户端共享的指针。
+	// ForSpace 派生客户端共享的指针。校验代次与 token 身份，避免把旧账号写回。
 	c.mu.Lock()
+	if c.loginEpoch != epoch || c.token == nil || c.token.AccessToken != issuedAt {
+		c.mu.Unlock()
+		return errors.New("登录态已变化，丢弃过期的 session 刷新结果")
+	}
 	c.token.SessionKey = resp.SessionKey
 	c.token.SessionSecret = resp.SessionSecret
 	c.token.FamilySessionKey = resp.FamilySessionKey
@@ -680,13 +708,16 @@ func (c *Client) refreshSession(depth int) error {
 func (c *Client) RefreshToken() error { return c.refreshToken(0) }
 
 func (c *Client) refreshToken(depth int) error {
-	rt := c.tokenSnapshot().RefreshToken
+	snapshot := c.tokenSnapshot()
+	rt := snapshot.RefreshToken
 	if rt == "" {
 		rt = c.Config().RefreshToken
 	}
 	if rt == "" {
 		return errors.New("no refresh token")
 	}
+	epoch := c.currentLoginEpoch()
+	issuedRT := snapshot.RefreshToken
 	var resp RefreshTokenResp
 	var erron RespErr
 	_, err := c.client.R().
@@ -708,6 +739,10 @@ func (c *Client) refreshToken(depth int) error {
 		return fmt.Errorf("refresh token failed: %s", resp.Msg)
 	}
 	c.mu.Lock()
+	if c.loginEpoch != epoch || (c.token != nil && c.token.RefreshToken != issuedRT) {
+		c.mu.Unlock()
+		return errors.New("登录态已变化，丢弃过期的 token 刷新结果")
+	}
 	if c.token == nil {
 		c.token = &TokenInfo{}
 	}

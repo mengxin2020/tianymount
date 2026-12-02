@@ -253,13 +253,20 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 		return syscall.EROFS
 	}
 	if size, ok := in.GetSize(); ok {
-		n.setSize(int64(size))
-		if wf, ok := f.(*createFile); ok {
+		wf, isWrite := f.(*createFile)
+		if isWrite {
 			wf.mu.Lock()
 			if err := wf.tmp.Truncate(int64(size)); err == nil {
 				wf.size = int64(size)
+				n.setSize(int64(size))
 			}
 			wf.mu.Unlock()
+		} else if int64(size) != n.getSize() {
+			// 无写句柄（如 truncate -s 命令）：真正执行下载→截断→回传，
+			// 不能只改本地 size 谎报成功，也不能直接返回 ENOSYS 打断常见操作。
+			if errno := n.truncateCloud(int64(size)); errno != fs.OK {
+				return errno
+			}
 		}
 	}
 	if mt, ok := in.GetMTime(); ok && !mt.IsZero() {
@@ -269,6 +276,30 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 	}
 	n.attr(out)
 	return fs.OK
+}
+
+// truncateCloud 在无写句柄时执行云端截断：下载原文件到临时文件，截断后回传覆盖。
+func (n *node) truncateCloud(size int64) syscall.Errno {
+	id, name, path := n.getID(), n.name, n.getPath()
+	if id == "" {
+		return syscall.ENOENT
+	}
+	wf, err := newCreateFile(n.client, name, "", path)
+	if err != nil {
+		return syscall.EIO
+	}
+	defer wf.cleanup()
+	if err := n.client.Download(id, wf.tmp); err != nil {
+		return errnoFromErr(err)
+	}
+	if err := wf.tmp.Truncate(size); err != nil {
+		return syscall.EIO
+	}
+	if st, err := wf.tmp.Stat(); err == nil {
+		wf.size = st.Size()
+	}
+	wf.owner = n
+	return wf.doUploadLocked()
 }
 
 // Lookup 查找子节点：先用已缓存 inode，再查目录列表缓存，最后才落 API
@@ -517,7 +548,7 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if newPath == parentPath {
 		err = n.client.Rename(oldPath, newName)
 	} else {
-		err = n.client.Move(oldPath, newPath)
+		err = n.client.MoveTo(oldPath, newPath, newName)
 	}
 	if err != nil {
 		return errnoFromErr(err)

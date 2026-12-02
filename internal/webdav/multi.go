@@ -25,6 +25,8 @@ type MultiFileSystem struct {
 	familyMu      sync.Mutex
 	familyTried   bool
 	familyProvide func() *cloud189.Client
+	shadowChecked bool
+	shadowed      bool // 个人云根目录已有同名「家庭云」真实目录
 }
 
 // NewMultiFileSystem 个人云作为根；familyProvider 按需返回家庭云客户端。
@@ -43,23 +45,38 @@ func (m *MultiFileSystem) ResetFamily() {
 	m.familyMu.Lock()
 	m.familyTried = false
 	m.family = nil
+	m.shadowChecked = false
+	m.shadowed = false
 	m.familyMu.Unlock()
 }
 
 func (m *MultiFileSystem) familyFS() *FileSystem {
 	m.familyMu.Lock()
-	defer m.familyMu.Unlock()
-	if !m.familyTried {
-		// 只有真正拿到客户端才算"已尝试"；网络抖动返回 nil 时下次请求还应重试
-		if m.familyProvide != nil {
-			if c := m.familyProvide(); c != nil {
-				m.family = NewFileSystem(c)
-				m.family.SetReadOnly(m.personal.ReadOnly())
-				m.familyTried = true
-			}
-		}
+	if m.familyTried || m.family != nil {
+		f := m.family
+		m.familyMu.Unlock()
+		return f
 	}
-	return m.family
+	m.familyMu.Unlock()
+	// provider 可能做 FamilyList 网络调用，必须在锁外执行，
+	// 否则慢响应会让所有需要 familyMu 的 WebDAV 请求排队。
+	if m.familyProvide == nil {
+		return nil
+	}
+	c := m.familyProvide()
+	if c == nil {
+		return nil // 网络抖动时下次请求重试
+	}
+	fs := NewFileSystem(c)
+	fs.SetReadOnly(m.personal.ReadOnly())
+	m.familyMu.Lock()
+	if m.family == nil {
+		m.family = fs
+		m.familyTried = true
+	}
+	result := m.family
+	m.familyMu.Unlock()
+	return result
 }
 
 // SetBase / SetReadOnly 保持与原 FileSystem 一致的管理端接口。
@@ -73,12 +90,38 @@ func (m *MultiFileSystem) SetReadOnly(ro bool) {
 	}
 }
 
+// familyVirtualEnabled 判断虚拟「家庭云」目录是否应该暴露。
+// 若个人云根目录已有同名真实目录，则真实目录优先，不启用虚拟目录，
+// 保证列表展示与 splitName 路由使用同一判定。
+func (m *MultiFileSystem) familyVirtualEnabled() bool {
+	if m.familyFS() == nil {
+		return false
+	}
+	m.familyMu.Lock()
+	defer m.familyMu.Unlock()
+	if !m.shadowChecked {
+		// 只在成功取得列表后才标记已检查；网络失败时下次请求重试
+		if root, err := m.personal.rootObject(); err == nil {
+			if objs, err := m.personal.cachedDirList(root.GetID()); err == nil {
+				for _, o := range objs {
+					if o.GetName() == familyPrefix {
+						m.shadowed = true
+						break
+					}
+				}
+				m.shadowChecked = true
+			}
+		}
+	}
+	return !m.shadowed
+}
+
 // splitName 判断路径属于家庭云还是个人云，并返回去掉虚拟前缀后的子路径。
 // 只有家庭云真的可用时才把同名前缀当成虚拟目录，
 // 避免个人云根目录下真实存在的「家庭云」文件夹被遮蔽。
 func (m *MultiFileSystem) splitName(name string) (bool, string) {
 	name = strings.Trim(cleanPath(name), "/")
-	if m.familyFS() == nil {
+	if !m.familyVirtualEnabled() {
 		return false, name
 	}
 	if name == familyPrefix {
@@ -202,18 +245,9 @@ func (d *multiRootDir) Readdir(count int) ([]os.FileInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		if d.fs.familyFS() != nil {
-			// 个人云根目录已有同名真实目录时不追加虚拟目录，避免遮蔽真实文件
-			exists := false
-			for _, e := range ents {
-				if e.Name() == familyPrefix {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				ents = append(ents, virtualDirInfo{name: familyPrefix})
-			}
+		if d.fs.familyVirtualEnabled() {
+			// familyVirtualEnabled 已排除同名真实目录，这里可安全追加虚拟目录
+			ents = append(ents, virtualDirInfo{name: familyPrefix})
 		}
 		d.ents = ents
 	}
