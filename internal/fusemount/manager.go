@@ -276,13 +276,26 @@ func Mount(c *cloud189.Client, mountPoint string, allowOther bool) error {
 var octalEscapeRE = regexp.MustCompile(`\\([0-7]{3})`)
 
 func octalUnescape(s string) string {
-	return octalEscapeRE.ReplaceAllStringFunc(s, func(m string) string {
-		v, err := strconv.ParseUint(m[1:], 8, 8)
+	// mountinfo 的八进制转义是按字节的：多字节 UTF-8 路径（如中文）
+	// 必须先把所有字节收集到 []byte，再一次解码为字符串，
+	// 逐个 string(rune(byte)) 会把每个字节当码点，产生乱码。
+	var out []byte
+	last := 0
+	for _, loc := range octalEscapeRE.FindAllStringIndex(s, -1) {
+		out = append(out, s[last:loc[0]]...)
+		v, err := strconv.ParseUint(s[loc[0]+1:loc[1]], 8, 8)
 		if err != nil {
-			return m
+			out = append(out, s[loc[0]:loc[1]]...)
+		} else {
+			out = append(out, byte(v))
 		}
-		return string(rune(v))
-	})
+		last = loc[1]
+	}
+	if last == 0 {
+		return s
+	}
+	out = append(out, s[last:]...)
+	return string(out)
 }
 
 // isMountPoint 判断目录是否已经是一个挂载点

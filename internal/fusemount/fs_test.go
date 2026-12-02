@@ -49,7 +49,7 @@ func TestNodeMetaConcurrentAccess(t *testing.T) {
 }
 
 func TestOctalUnescape(t *testing.T) {
-	got := octalUnescape(`/vol1/1000/\346\210\221\201\254\040x`)
+	got := octalUnescape(`/vol1/1000/\345\256\266\345\272\255\344\272\221\040x`)
 	if want := "/vol1/1000/家庭云 x"; got != want {
 		t.Fatalf("octalUnescape = %q, want %q", got, want)
 	}
