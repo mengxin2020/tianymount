@@ -493,12 +493,11 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 			return nil
 		case 2: // 存在冲突
 			return errors.New("存在同名文件冲突")
-		case 3, 5, -1: // 失败/取消/异常
-			// 云端批量任务偶发把已执行成功的操作报成 status=3（实测 MOVE/DELETE 已生效但状态为 3）。
-			// 若服务端明确报告失败项数（failedCount>0）才认定失败；
-			// failedCount==0 时视为状态误报，避免把成功操作误判成失败。
+		case 5, -1: // 取消/异常：明确失败
+			return fmt.Errorf("任务 %s 异常 (status=%d)", taskID, resp.TaskStatus)
+		case 3: // 云端用 3 表示"已受理/处理中"（res_message=成功），操作会异步生效
 			if resp.FailedCount > 0 {
-				return fmt.Errorf("任务 %s 有 %d 项失败 (status=%d)", taskID, resp.FailedCount, resp.TaskStatus)
+				return fmt.Errorf("任务 %s 有 %d 项失败", taskID, resp.FailedCount)
 			}
 			return nil
 		}
@@ -557,8 +556,8 @@ func (c *Client) Move(srcPath, dstDirPath string) error {
 }
 
 // MoveTo 移动文件/文件夹到目标目录并可指定新文件名。
-// 批量 MOVE 任务的 fileName 是源文件名，云端不支持在移动时改名；
-// 因此 newName 非空时分两步：先移动到目标目录（保留原名），再在目标目录重命名。
+// 使用天翼云专用 moveFile.action / moveFolder.action：一步完成移动（可同时改名），
+// 同步返回结果，不依赖批量任务的异步状态（批量 MOVE 实测会报 status=3 但未生效）。
 func (c *Client) MoveTo(srcPath, dstDirPath, newName string) error {
 	obj, err := c.GetByPath(srcPath)
 	if err != nil {
@@ -568,30 +567,25 @@ func (c *Client) MoveTo(srcPath, dstDirPath, newName string) error {
 	if err != nil {
 		return err
 	}
-	origName := obj.GetName()
-	item := batchTaskItem{FileID: obj.GetID(), FileName: origName}
+	name := obj.GetName()
+	if newName != "" {
+		name = newName
+	}
+	endpoint, params := "moveFile.action", Params{
+		"fileId":             obj.GetID(),
+		"destFileName":       name,
+		"destParentFolderId": dstID,
+	}
 	if obj.IsDir() {
-		item.IsFolder = 1
-	}
-	taskID, err := c.batchTask("MOVE", []batchTaskItem{item}, dstID)
-	if err != nil {
-		return err
-	}
-	if err := c.waitTask("MOVE", taskID, 400*time.Millisecond, 5*time.Minute); err != nil {
-		return err
-	}
-	c.invalidateListCache()
-	if newName == "" || newName == origName {
-		return nil
-	}
-	// 目标目录内重命名：用 fileId 直接调用 rename 接口，不依赖路径缓存
-	endpoint, params := "renameFile.action", Params{"fileId": obj.GetID(), "destFileName": newName}
-	if obj.IsDir() {
-		endpoint = "renameFolder.action"
-		params = Params{"folderId": obj.GetID(), "destFolderName": newName}
+		endpoint = "moveFolder.action"
+		params = Params{
+			"folderId":           obj.GetID(),
+			"destFolderName":     name,
+			"destParentFolderId": dstID,
+		}
 	}
 	if _, err := c.post(c.fileAPI(endpoint, true), c.withFamily(params), nil); err != nil {
-		return fmt.Errorf("移动后重命名失败: %w", err)
+		return fmt.Errorf("移动失败: %w", err)
 	}
 	c.invalidateListCache()
 	return nil
