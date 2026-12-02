@@ -31,6 +31,13 @@
     });
   }
 
+  function colorLogText(s) {
+    return esc(s).replace(/(结果=)(成功|失败)/g, function (all, prefix, word) {
+      var cls = word === '成功' ? 'log-ok' : 'log-fail';
+      return prefix + '<span class="' + cls + '">' + word + '</span>';
+    });
+  }
+
   function fmtSize(n) {
     n = Number(n);
     if (!isFinite(n) || n < 0) return '—';
@@ -822,10 +829,11 @@
     api('/_admin/api/logs?lines=300').then(function (d) {
       $('#logPath').textContent = d.file ? d.file : '未配置日志文件';
       var box = $('#logBox');
-      box.textContent = (d.lines && d.lines.length) ? d.lines.join('\n') : '暂无日志';
+      var lines = (d.lines && d.lines.length) ? d.lines : ['暂无日志'];
+      box.innerHTML = lines.map(colorLogText).join('\n');
       box.scrollTop = box.scrollHeight;
     }).catch(function (e) {
-      $('#logBox').textContent = e.message;
+      $('#logBox').innerHTML = colorLogText(e.message);
     });
   }
   $('#btnLogReload').addEventListener('click', loadLogs);
