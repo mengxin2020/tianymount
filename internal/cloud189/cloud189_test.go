@@ -118,3 +118,76 @@ func TestLoadConfigStripsPlainPassword(t *testing.T) {
 		t.Fatal("access token lost during migration")
 	}
 }
+
+func TestListCacheHit(t *testing.T) {
+	obj := &Folder{ID: "cached", Name: "cached"}
+	c := &Client{listCache: map[string]listCacheEntry{
+		"parent": {objects: []Object{obj}, at: time.Now()},
+	}}
+	got, err := c.List("parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].GetID() != "cached" {
+		t.Fatalf("cached list = %+v", got)
+	}
+}
+
+func TestInvalidateListCache(t *testing.T) {
+	c := &Client{
+		listCache: map[string]listCacheEntry{"parent": {objects: []Object{}, at: time.Now()}},
+		pathCache: map[string]string{"a/b": "id"},
+	}
+	c.invalidateListCache()
+	if len(c.listCache) != 0 || len(c.pathCache) != 0 {
+		t.Fatal("caches were not invalidated")
+	}
+}
+
+func TestForSpaceFamily(t *testing.T) {
+	c := &Client{cfg: &Config{}, pathCache: map[string]string{}, downloadCache: map[string]downloadLink{}, listCache: map[string]listCacheEntry{}}
+	family := c.ForSpace("family", "123")
+	if !family.IsFamily() {
+		t.Fatal("derived client is not in family mode")
+	}
+	if family.Config().FamilyID != "123" || family.Config().CloudSpace != "family" {
+		t.Fatalf("family config mismatch: %+v", family.Config())
+	}
+	if family.RootID() != "" {
+		t.Fatalf("family root id = %q, want empty", family.RootID())
+	}
+}
+
+func TestCASSliceSize(t *testing.T) {
+	cases := []struct{ size, want int64 }{
+		{1, 10 << 20},
+		{999 << 20, 10 << 20},
+		{10000 << 20, 20 << 20},
+		{20000 << 20, 50 << 20},
+	}
+	for _, c := range cases {
+		if got := casSliceSize(c.size); got != c.want {
+			t.Errorf("casSliceSize(%d) = %d, want %d", c.size, got, c.want)
+		}
+	}
+}
+
+func TestCASSliceMD5SingleSlice(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "single.bin")
+	data := []byte("tianyi cas single slice")
+	if err := os.WriteFile(p, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileMD5, err := md5File(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sliceMD5, err := casSliceMD5(p, int64(len(data)), fileMD5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sliceMD5 != fileMD5 {
+		t.Fatalf("sliceMD5 = %s, want %s", sliceMD5, fileMD5)
+	}
+}

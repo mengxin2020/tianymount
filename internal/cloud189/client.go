@@ -29,13 +29,25 @@ type Client struct {
 	pathCache map[string]string
 	// DownloadCache fileId→下载直链缓存（FUSE 顺序读/随机 seek 避免每次打 API）
 	downloadCache map[string]downloadLink
-	cacheMu       sync.RWMutex
+	// ListCache parentID→目录列表缓存（WebDAV/FUSE 共享，避免重复分页拉取）
+	listCache map[string]listCacheEntry
+	cacheMu   sync.RWMutex
 }
 
 type downloadLink struct {
 	url string
 	at  time.Time
 }
+
+type listCacheEntry struct {
+	objects []Object
+	at      time.Time
+}
+
+const (
+	listCacheTTL = 30 * time.Second
+	listCacheMax = 256
+)
 
 type BaseLoginParam struct {
 	Lt      string
@@ -67,6 +79,7 @@ func New(cfg *Config) (*Client, error) {
 		stream:        &http.Client{Jar: jar},
 		pathCache:     make(map[string]string),
 		downloadCache: make(map[string]downloadLink),
+		listCache:     make(map[string]listCacheEntry),
 	}
 	if cfg.AccessToken != "" {
 		c.token = &TokenInfo{AccessToken: cfg.AccessToken, RefreshToken: cfg.RefreshToken}
@@ -95,6 +108,7 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 		baseParams:    c.baseParams,
 		pathCache:     make(map[string]string),
 		downloadCache: make(map[string]downloadLink),
+		listCache:     make(map[string]listCacheEntry),
 	}
 	// 复制配置，避免 SetSpace 写回主配置；只调整云空间字段
 	cfg := *c.cfg

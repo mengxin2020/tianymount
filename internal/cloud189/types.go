@@ -425,14 +425,34 @@ func (c *Client) resolvePath(path string) (string, error) {
 	if path == "" {
 		return c.RootID(), nil
 	}
+	c.cacheMu.RLock()
+	cachedID, ok := c.pathCache[path]
+	c.cacheMu.RUnlock()
+	if ok {
+		return cachedID, nil
+	}
+
 	parts := strings.Split(path, "/")
 	parentID := c.RootID()
+	prefixParts := make([]string, 0, len(parts))
 	for _, name := range parts {
+		prefixParts = append(prefixParts, name)
+		prefix := strings.Join(prefixParts, "/")
+		c.cacheMu.RLock()
+		cached, hit := c.pathCache[prefix]
+		c.cacheMu.RUnlock()
+		if hit {
+			parentID = cached
+			continue
+		}
 		obj, err := c.findChild(parentID, name)
 		if err != nil {
 			return "", err
 		}
 		parentID = obj.GetID()
+		c.cacheMu.Lock()
+		c.pathCache[prefix] = parentID
+		c.cacheMu.Unlock()
 	}
 	return parentID, nil
 }

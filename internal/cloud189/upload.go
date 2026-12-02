@@ -197,6 +197,7 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 	// 失败不影响原有上传流程。
 	if res, e := c.tryCASRapidUpload(localPath, name, dstDirID, size, fileMD5, overwrite); e == nil {
 		fmt.Fprintf(os.Stderr, "[upload] CAS 秒传成功: %s (%d 字节)\n", name, size)
+		c.invalidateListCache()
 		return res, nil
 	} else {
 		fmt.Fprintf(os.Stderr, "[upload] CAS 秒传未命中，回退普通上传: %s (%v)\n", name, e)
@@ -310,6 +311,7 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 	if err != nil {
 		return nil, err
 	}
+	c.invalidateListCache()
 	return &UploadResult{File: *file, Rapid: rapid, Uploaded: size}, nil
 }
 

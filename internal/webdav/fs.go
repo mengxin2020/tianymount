@@ -154,7 +154,8 @@ func cleanPath(name string) string {
 	if name == "" {
 		return ""
 	}
-	return path.Clean(name)
+	// 先拼成绝对路径再 Clean，确保 ../ 无法逃出云盘根目录。
+	return strings.TrimPrefix(path.Clean("/"+name), "/")
 }
 
 func (fs *FileSystem) rootObject() (cloud189.Object, error) {

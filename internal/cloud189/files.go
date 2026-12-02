@@ -11,8 +11,45 @@ import (
 	"time"
 )
 
-// List 列出目录内容
+// List 列出目录内容。短期缓存避免 WebDAV/FUSE 重复分页拉取同一大目录。
 func (c *Client) List(parentID string) ([]Object, error) {
+	c.cacheMu.RLock()
+	if e, ok := c.listCache[parentID]; ok && time.Since(e.at) < listCacheTTL {
+		objects := e.objects
+		c.cacheMu.RUnlock()
+		return objects, nil
+	}
+	c.cacheMu.RUnlock()
+
+	objects, err := c.listUncached(parentID)
+	if err != nil {
+		return nil, err
+	}
+	c.cacheMu.Lock()
+	if len(c.listCache) >= listCacheMax {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, e := range c.listCache {
+			if oldestKey == "" || e.at.Before(oldestAt) {
+				oldestKey, oldestAt = k, e.at
+			}
+		}
+		delete(c.listCache, oldestKey)
+	}
+	c.listCache[parentID] = listCacheEntry{objects: objects, at: time.Now()}
+	c.cacheMu.Unlock()
+	return objects, nil
+}
+
+// invalidateListCache 写操作后清空目录列表与路径缓存。
+func (c *Client) invalidateListCache() {
+	c.cacheMu.Lock()
+	c.listCache = make(map[string]listCacheEntry)
+	c.pathCache = make(map[string]string)
+	c.cacheMu.Unlock()
+}
+
+func (c *Client) listUncached(parentID string) ([]Object, error) {
 	if err := c.ensureLogin(); err != nil {
 		return nil, err
 	}
@@ -283,6 +320,7 @@ func (c *Client) Mkdir(path string) error {
 		c.pathCache[path] = parentID
 		c.cacheMu.Unlock()
 	}
+	c.invalidateListCache()
 	return nil
 }
 
@@ -369,7 +407,11 @@ func (c *Client) Remove(path string) error {
 	if err != nil {
 		return err
 	}
-	return c.waitTask("DELETE", taskID, 400*time.Millisecond, 5*time.Minute)
+	if err := c.waitTask("DELETE", taskID, 400*time.Millisecond, 5*time.Minute); err != nil {
+		return err
+	}
+	c.invalidateListCache()
+	return nil
 }
 
 // Rename 重命名
@@ -387,6 +429,9 @@ func (c *Client) Rename(path, newName string) error {
 		params = Params{"folderId": obj.GetID(), "destFolderName": newName}
 	}
 	_, err = c.post(c.fileAPI(endpoint, true), c.withFamily(params), nil)
+	if err == nil {
+		c.invalidateListCache()
+	}
 	return err
 }
 
@@ -408,7 +453,11 @@ func (c *Client) Move(srcPath, dstDirPath string) error {
 	if err != nil {
 		return err
 	}
-	return c.waitTask("MOVE", taskID, 400*time.Millisecond, 5*time.Minute)
+	if err := c.waitTask("MOVE", taskID, 400*time.Millisecond, 5*time.Minute); err != nil {
+		return err
+	}
+	c.invalidateListCache()
+	return nil
 }
 
 // Copy 复制文件/文件夹
@@ -429,7 +478,11 @@ func (c *Client) Copy(srcPath, dstDirPath string) error {
 	if err != nil {
 		return err
 	}
-	return c.waitTask("COPY", taskID, time.Second, 10*time.Minute)
+	if err := c.waitTask("COPY", taskID, time.Second, 10*time.Minute); err != nil {
+		return err
+	}
+	c.invalidateListCache()
+	return nil
 }
 
 func jsonString(v interface{}) string {
@@ -451,7 +504,7 @@ func (c *Client) CapacityAll() (personal, family SpaceUsage, err error) {
 		return
 	}
 	var resp struct {
-		ResCode int `json:"res_code"`
+		ResCode           int `json:"res_code"`
 		CloudCapacityInfo struct {
 			TotalSize int64 `json:"totalSize"`
 			UsedSize  int64 `json:"usedSize"`
@@ -475,7 +528,7 @@ func (c *Client) CapacityPersonal() (personal SpaceUsage, err error) {
 		return
 	}
 	var resp struct {
-		ResCode int `json:"res_code"`
+		ResCode           int `json:"res_code"`
 		CloudCapacityInfo struct {
 			TotalSize int64 `json:"totalSize"`
 			UsedSize  int64 `json:"usedSize"`

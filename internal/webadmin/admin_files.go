@@ -1,0 +1,391 @@
+package webadmin
+
+import (
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+)
+
+type listItem struct {
+	Name  string `json:"name"`
+	Dir   bool   `json:"dir"`
+	Size  int64  `json:"size"`
+	MTime string `json:"mtime"`
+	ID    string `json:"id"`
+}
+
+type opResult struct {
+	Name  string `json:"name,omitempty"`
+	Path  string `json:"path,omitempty"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+	Rapid bool   `json:"rapid,omitempty"`
+	Msg   string `json:"msg,omitempty"`
+}
+
+func (a *Admin) apiList(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	p := normPath(r.URL.Query().Get("path"))
+	root, _ := cl.FileSettings()
+	root = normPath(root)
+	if root != "" {
+		if p == "" {
+			p = root
+		}
+		if !underCloudRoot(p, root) {
+			respondErr(w, http.StatusForbidden, fmt.Errorf("已限制在 /%s 目录内", root))
+			return
+		}
+	}
+	objs, err := cl.ListByPath(p)
+	if err != nil && p != "" && (root == "" || p == root) {
+		// 路径在当前云空间不存在（例如刚从个人云切到家庭云，nas 不适用）：
+		// 自动回退到当前空间根目录，避免文件页残留旧路径时报 not found。
+		_, readOnly := cl.FileSettings()
+		_ = cl.SetPathSettings("", readOnly)
+		if a.onRootChange != nil {
+			a.onRootChange("", readOnly)
+		}
+		p = ""
+		objs, err = cl.ListByPath("")
+	}
+	if err != nil {
+		respondErr(w, http.StatusBadGateway, err)
+		return
+	}
+	items := make([]listItem, 0, len(objs))
+	for _, o := range objs {
+		items = append(items, listItem{
+			Name:  o.GetName(),
+			Dir:   o.IsDir(),
+			Size:  o.GetSize(),
+			MTime: modTimeOf(o),
+			ID:    o.GetID(),
+		})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Dir != items[j].Dir {
+			return items[i].Dir
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+	respondOK(w, map[string]interface{}{"path": p, "items": items})
+}
+
+func (a *Admin) apiMkdir(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		respondErr(w, http.StatusBadRequest, errors.New("文件夹名称不合法"))
+		return
+	}
+	if err := a.checkFilePath(cl, joinPath(normPath(req.Path), name)); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	if err := cl.Mkdir(joinPath(normPath(req.Path), name)); err != nil {
+		respondErr(w, http.StatusBadGateway, err)
+		return
+	}
+	respondOK(w, map[string]interface{}{"msg": "已创建文件夹"})
+}
+
+func (a *Admin) apiRename(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p := normPath(req.Path)
+	name := strings.TrimSpace(req.Name)
+	if p == "" {
+		respondErr(w, http.StatusBadRequest, errors.New("不能重命名根目录"))
+		return
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		respondErr(w, http.StatusBadRequest, errors.New("名称不合法"))
+		return
+	}
+	if err := a.checkFilePath(cl, p); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	if err := cl.Rename(p, name); err != nil {
+		respondErr(w, http.StatusBadGateway, err)
+		return
+	}
+	respondOK(w, map[string]interface{}{"msg": "已重命名"})
+}
+
+func (a *Admin) apiDelete(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	var req struct {
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	paths := req.Paths
+	if len(paths) == 0 && req.Path != "" {
+		paths = []string{req.Path}
+	}
+	if len(paths) == 0 {
+		respondErr(w, http.StatusBadRequest, errors.New("未指定要删除的文件"))
+		return
+	}
+	results := make([]opResult, 0, len(paths))
+	for _, p := range paths {
+		p = normPath(p)
+		if p == "" {
+			results = append(results, opResult{Path: p, Error: "不能删除根目录"})
+			continue
+		}
+		if err := a.checkFilePath(cl, p); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		if err := cl.Remove(p); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+		} else {
+			results = append(results, opResult{Path: p, OK: true})
+		}
+	}
+	respondOK(w, map[string]interface{}{"results": results})
+}
+
+func (a *Admin) apiMove(w http.ResponseWriter, r *http.Request) {
+	a.batchTransfer(w, r, false)
+}
+
+func (a *Admin) apiCopy(w http.ResponseWriter, r *http.Request) {
+	a.batchTransfer(w, r, true)
+}
+
+func (a *Admin) batchTransfer(w http.ResponseWriter, r *http.Request, copyOp bool) {
+	cl := a.clientFor(r)
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	var req struct {
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
+		Dst   string   `json:"dst"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	paths := req.Paths
+	if len(paths) == 0 && req.Path != "" {
+		paths = []string{req.Path}
+	}
+	dst := normPath(req.Dst)
+	if len(paths) == 0 {
+		respondErr(w, http.StatusBadRequest, errors.New("未指定文件"))
+		return
+	}
+	results := make([]opResult, 0, len(paths))
+	for _, p := range paths {
+		p = normPath(p)
+		if err := a.checkFilePath(cl, p); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		if err := a.checkFilePath(cl, dst); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		var err error
+		if copyOp {
+			err = cl.Copy(p, dst)
+		} else {
+			err = cl.Move(p, dst)
+		}
+		if err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+		} else {
+			results = append(results, opResult{Path: p, OK: true})
+		}
+	}
+	respondOK(w, map[string]interface{}{"results": results})
+}
+
+func (a *Admin) apiUpload(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	if !cl.IsLoggedIn() {
+		respondErr(w, http.StatusUnauthorized, errors.New("尚未登录，请先扫码登录"))
+		return
+	}
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	dir := normPath(r.URL.Query().Get("path"))
+	if err := a.checkFilePath(cl, dir); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	overwrite := r.URL.Query().Get("overwrite") != "0"
+	dirID, err := cl.GetIDByPath(dir)
+	if err != nil {
+		respondErr(w, http.StatusBadGateway, fmt.Errorf("目标目录不可用: %w", err))
+		return
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		respondErr(w, http.StatusBadRequest, fmt.Errorf("请使用 multipart/form-data 上传: %w", err))
+		return
+	}
+	tmpDir := os.TempDir()
+	if v := os.Getenv("TIANYI_TMPDIR"); v != "" {
+		tmpDir = v
+	}
+	results := make([]opResult, 0, 4)
+	for {
+		part, perr := mr.NextPart()
+		if perr == io.EOF {
+			break
+		}
+		if perr != nil {
+			respondErr(w, http.StatusBadRequest, perr)
+			return
+		}
+		name := part.FileName()
+		if name == "" {
+			_ = part.Close()
+			continue
+		}
+		name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+		if name == "." || name == ".." || name == "/" {
+			_ = part.Close()
+			continue
+		}
+		tmp, terr := os.CreateTemp(tmpDir, "tianyi-admin-*")
+		if terr != nil {
+			_ = part.Close()
+			respondErr(w, http.StatusInternalServerError, terr)
+			return
+		}
+		tmpName := tmp.Name()
+		_, cerr := io.Copy(tmp, part)
+		_ = tmp.Close()
+		_ = part.Close()
+		if cerr != nil {
+			_ = os.Remove(tmpName)
+			results = append(results, opResult{Name: name, Error: cerr.Error()})
+			continue
+		}
+		res, uerr := cl.UploadFromPath(tmpName, name, dirID, overwrite)
+		_ = os.Remove(tmpName)
+		if uerr != nil {
+			results = append(results, opResult{Name: name, Error: uerr.Error()})
+			continue
+		}
+		results = append(results, opResult{Name: name, OK: true, Rapid: res.Rapid, Msg: "上传完成"})
+	}
+	if len(results) == 0 {
+		respondErr(w, http.StatusBadRequest, errors.New("没有收到文件"))
+		return
+	}
+	respondOK(w, map[string]interface{}{"results": results})
+}
+
+func (a *Admin) apiDownload(w http.ResponseWriter, r *http.Request) {
+	cl := a.clientFor(r)
+	p := normPath(r.URL.Query().Get("path"))
+	if p == "" {
+		respondErr(w, http.StatusBadRequest, errors.New("不能下载根目录"))
+		return
+	}
+	if err := a.checkFilePath(cl, p); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	obj, err := cl.GetByPath(p)
+	if err != nil {
+		respondErr(w, http.StatusNotFound, err)
+		return
+	}
+	if obj.IsDir() {
+		respondErr(w, http.StatusBadRequest, errors.New("暂不支持下载文件夹"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": obj.GetName()}))
+	if size := obj.GetSize(); size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	if err := cl.Download(obj.GetID(), w); err != nil {
+		fmt.Fprintln(os.Stderr, "[admin] download", p, "failed:", err)
+	}
+}
+
+func modTimeOf(o cloud189.Object) string {
+	return o.GetModifyTime()
+}
+
+// underCloudRoot 判断云盘路径是否在限制目录内
+func underCloudRoot(p, root string) bool {
+	if root == "" {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+"/")
+}
+
+// checkWritable 只读保护开启时禁止一切写操作
+func (a *Admin) checkWritable() error {
+	if a.client.FileReadOnly() {
+		return errors.New("目录为只读，已禁止写入操作")
+	}
+	return nil
+}
+
+// checkFilePath 锁定模式下限制所有文件操作都在指定目录内
+func (a *Admin) checkFilePath(cl *cloud189.Client, p string) error {
+	root, _ := cl.FileSettings()
+	root = normPath(root)
+	if root == "" {
+		return nil
+	}
+	if !underCloudRoot(normPath(p), root) {
+		return fmt.Errorf("已限制在 /%s 目录内", root)
+	}
+	return nil
+}
