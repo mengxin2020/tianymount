@@ -8,6 +8,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -139,13 +140,6 @@ func (c *Client) familyID() string {
 	return c.cfg.FamilyID
 }
 
-// saveConfig 在锁内保存配置，保证写入与落盘顺序一致。
-func (c *Client) saveConfig() error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.cfg.Save()
-}
-
 // ForSpace 派生一个指定云空间的客户端上下文。
 // 共享 token/HTTP 客户端与登录态（token 指针共享，刷新对两个上下文同时生效），
 // 但使用独立的 cfg 与缓存，使个人云与家庭云可以同时浏览、互不污染。
@@ -170,9 +164,14 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 		cfg.FileRootPath = ""
 	}
 	cc.cfg = &cfg
-	c.mu.RLock()
+	// 首次登录前派生时主客户端 token 可能为 nil。先创建一个空的共享对象，
+	// 这样登录 applyToken 原地写入后所有已派生客户端立即可见。
+	c.mu.Lock()
+	if c.token == nil {
+		c.token = &TokenInfo{}
+	}
 	cc.token = c.token // 共享 token 指针：任一方刷新 session，另一方立即生效
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	return cc
 }
 
@@ -318,6 +317,10 @@ func (c *Client) clearCaches() {
 	c.cacheMu.Unlock()
 }
 
+// InvalidateCaches 供管理端在写操作后清理主客户端缓存。
+// 管理端的派生客户端各有独立缓存，只清派生实例会留下主 WebDAV/FUSE 上下文的旧数据。
+func (c *Client) InvalidateCaches() { c.clearCaches() }
+
 func (c *Client) IsLoggedIn() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -403,7 +406,8 @@ func (c *Client) WebDAVCredentials() (user, pass string) {
 	return c.cfg.WebDAVUser, c.cfg.WebDAVPass
 }
 
-// SetAdminPassword 设置管理页面访问密码（空字符串表示不校验）
+// SetAdminPassword 设置管理页面访问密码。管理端不允许空密码；
+// 启动时若配置为空会自动生成随机初始密码并写入配置。
 func (c *Client) SetAdminPassword(pass string) error {
 	c.mu.Lock()
 	c.cfg.AdminPass = pass
@@ -569,18 +573,16 @@ func (c *Client) refreshSession(depth int) error {
 	if resp.ResCode != 0 {
 		return errors.New(resp.ResMessage)
 	}
+	// 函数开头已保证 token 非空（否则 at=="" 提前返回）；原地更新以维持
+	// ForSpace 派生客户端共享的指针。
 	c.mu.Lock()
-	if c.token == nil {
-		c.token = &resp
-	} else {
-		c.token.SessionKey = resp.SessionKey
-		c.token.SessionSecret = resp.SessionSecret
-		c.token.FamilySessionKey = resp.FamilySessionKey
-		c.token.FamilySessionSecret = resp.FamilySessionSecret
-		c.token.UserID = resp.UserID
-		c.token.LoginName = resp.LoginName
-		c.token.NickName = resp.NickName
-	}
+	c.token.SessionKey = resp.SessionKey
+	c.token.SessionSecret = resp.SessionSecret
+	c.token.FamilySessionKey = resp.FamilySessionKey
+	c.token.FamilySessionSecret = resp.FamilySessionSecret
+	c.token.UserID = resp.UserID
+	c.token.LoginName = resp.LoginName
+	c.token.NickName = resp.NickName
 	c.mu.Unlock()
 	return nil
 }
@@ -621,7 +623,10 @@ func (c *Client) refreshToken(depth int) error {
 		c.token = &TokenInfo{}
 	}
 	c.token.AccessToken = resp.AccessToken
-	c.token.RefreshToken = resp.RefreshToken
+	// 服务端可能不下发新的 refreshToken；此时保留原值，避免把有效 token 置空后无法再刷新
+	if resp.RefreshToken != "" {
+		c.token.RefreshToken = resp.RefreshToken
+	}
 	c.mu.Unlock()
 	c.saveTokens()
 	if depth >= maxAuthRetry {
@@ -698,6 +703,14 @@ func (c *Client) requestWithRetry(rawURL, method string, params Params, result i
 		callback(req)
 	}
 	if result != nil {
+		// 重试前清零结果对象：首次响应可能在报错前已部分反序列化，
+		// json.Unmarshal 不会清除旧字段，重试成功时会残留脏数据。
+		if retries > 0 {
+			v := reflect.ValueOf(result)
+			if v.Kind() == reflect.Ptr && !v.IsNil() {
+				v.Elem().Set(reflect.Zero(v.Elem().Type()))
+			}
+		}
 		req.SetResult(result)
 	}
 	res, err := req.Execute(method, rawURL)
@@ -728,6 +741,10 @@ func (c *Client) get(rawURL string, params Params, result interface{}) ([]byte, 
 // 并把加密串纳入签名。upload.cloud.189.cn 的 CAS 秒传接口要求这种方式，
 // 明文 query + 签名会返回 signature check false。
 func (c *Client) getEncrypted(rawURL string, params Params, result interface{}) ([]byte, error) {
+	return c.getEncryptedWithRetry(rawURL, params, result, 0)
+}
+
+func (c *Client) getEncryptedWithRetry(rawURL string, params Params, result interface{}, retries int) ([]byte, error) {
 	t := c.tokenSnapshot()
 	if t.SessionSecret == "" {
 		return nil, errors.New("not logged in")
@@ -768,10 +785,20 @@ func (c *Client) getEncrypted(rawURL string, params Params, result interface{}) 
 	if err != nil {
 		return nil, err
 	}
+	body := res.Body()
+	if strings.Contains(string(body), "InvalidSessionKey") || strings.Contains(string(body), "userSessionBO is null") {
+		if retries >= 1 {
+			return nil, errors.New("会话刷新重试次数超限")
+		}
+		if err := c.RefreshSession(); err != nil {
+			return nil, err
+		}
+		return c.getEncryptedWithRetry(rawURL, params, result, retries+1)
+	}
 	if erron.HasError() {
 		return nil, errors.New(erron.ErrorText())
 	}
-	return res.Body(), nil
+	return body, nil
 }
 
 func (c *Client) post(rawURL string, params Params, result interface{}) ([]byte, error) {
@@ -819,9 +846,10 @@ func (c *Client) initBaseParams() (*BaseLoginParam, error) {
 		u, _ := url.Parse(AuthURL)
 		jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
 	}
-	// resty 与 stream 必须共用同一个 jar，否则登录后下载/上传使用的 cookie 容器仍是旧的
+	// 只替换 resty 的 jar（登录请求用）。stream 的 jar 在 New 时绑定且不再改动：
+	// 下载直链与上传地址使用签名头，不依赖登录 cookie；运行时改 http.Client.Jar
+	// 会与并发的上传/下载构成数据竞争。
 	c.client.SetCookieJar(jar)
-	c.stream.Jar = jar
 
 	res, err := c.client.R().
 		SetQueryParams(map[string]string{

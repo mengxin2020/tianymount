@@ -23,6 +23,8 @@ case "${1:-}" in
             ARGS+=(-user "${WEBDAV_USER}")
             LOG_ARGS+=(-user "${WEBDAV_USER}")
         fi
+        # 日志可能包含敏感提示，限制为 root 可读；服务以 root 运行
+        touch "${TY_LOG}" 2>/dev/null && chmod 600 "${TY_LOG}" 2>/dev/null || true
         echo "$(date '+%F %T') Starting: ${TY_BIN} ${LOG_ARGS[*]}" >> "${TY_LOG}"
         TIANYI_CONFIG="${TRIM_PKGVAR:-/tmp}/tianyi-mount.json" \
         TIANYI_TMPDIR="${TRIM_PKGTMP:-/tmp}" \

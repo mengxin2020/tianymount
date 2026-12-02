@@ -94,6 +94,22 @@ func TestAdminWithoutPasswordDeniesAccess(t *testing.T) {
 	}
 }
 
+func TestAdminPasswordCannotBeCleared(t *testing.T) {
+	a := newTestAdmin(t, "strong-pass")
+	body, _ := json.Marshal(map[string]interface{}{"scope": "admin", "clear_admin_pass": true})
+	req := httptest.NewRequest(http.MethodPost, "http://nas:8055/_admin/api/settings", bytes.NewReader(body))
+	req.Header.Set("X-Requested-With", "tianyi-admin")
+	req.SetBasicAuth("", "strong-pass")
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("clear admin password status = %d, want 400", rec.Code)
+	}
+	if a.client.AdminPassword() != "strong-pass" {
+		t.Fatal("admin password was cleared")
+	}
+}
+
 func TestAdminRejectsMissingCSRFFromCrossOrigin(t *testing.T) {
 	a := newTestAdmin(t, "strong-pass")
 	body, _ := json.Marshal(map[string]string{"password": "strong-pass"})

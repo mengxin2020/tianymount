@@ -81,6 +81,12 @@ func (c *Client) List(parentID string) ([]Object, error) {
 	return objects, nil
 }
 
+// ListUncached 绕过列表缓存直接查询云端。
+// 用于需要强一致性的安全检查（例如 FUSE rmdir 判空），避免 30s 缓存导致误删。
+func (c *Client) ListUncached(parentID string) ([]Object, error) {
+	return c.listUncached(parentID)
+}
+
 // invalidateListCache 写操作后清空全部缓存，避免旧的直链/路径残留。
 func (c *Client) invalidateListCache() { c.clearCaches() }
 
@@ -163,7 +169,10 @@ func (c *Client) ListByPath(path string) ([]Object, error) {
 	return c.List(id)
 }
 
-const downloadLinkTTL = 5 * time.Minute
+const (
+	downloadLinkTTL = 5 * time.Minute
+	downloadLinkMax = 1024 // 避免浏览海量文件后直链缓存无界增长
+)
 
 // DownloadURL 获取文件下载直链（5 分钟内复用，避免 FUSE 每次读取都打 API）
 func (c *Client) DownloadURL(fileID string) (string, error) {
@@ -178,10 +187,30 @@ func (c *Client) DownloadURL(fileID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.rememberDownloadURL(fileID, u)
+	return u, nil
+}
+
+// rememberDownloadURL 带容量上限地写入直链缓存
+func (c *Client) rememberDownloadURL(fileID, u string) {
 	c.cacheMu.Lock()
+	if len(c.downloadCache) >= downloadLinkMax {
+		oldestKey, oldestAt := "", time.Time{}
+		for k, e := range c.downloadCache {
+			if time.Since(e.at) >= downloadLinkTTL {
+				delete(c.downloadCache, k)
+				continue
+			}
+			if oldestKey == "" || e.at.Before(oldestAt) {
+				oldestKey, oldestAt = k, e.at
+			}
+		}
+		if len(c.downloadCache) >= downloadLinkMax && oldestKey != "" {
+			delete(c.downloadCache, oldestKey)
+		}
+	}
 	c.downloadCache[fileID] = downloadLink{url: u, at: time.Now()}
 	c.cacheMu.Unlock()
-	return u, nil
 }
 
 func (c *Client) fetchDownloadURL(fileID string) (string, error) {
@@ -240,9 +269,7 @@ func (c *Client) DownloadFrom(fileID string, offset int64) (io.ReadCloser, error
 		if e != nil {
 			return nil, e
 		}
-		c.cacheMu.Lock()
-		c.downloadCache[fileID] = downloadLink{url: u, at: time.Now()}
-		c.cacheMu.Unlock()
+		c.rememberDownloadURL(fileID, u)
 		body, status, err = c.openDownload(u, offset)
 	}
 	if err != nil {
@@ -266,6 +293,14 @@ func safeDownloadRedirect(req *http.Request, via []*http.Request) error {
 
 // openDownload 请求直链并跟随一次 302，返回响应体、状态码
 func (c *Client) openDownload(u string, offset int64) (io.ReadCloser, int, error) {
+	// 首段直链来自云端 API，也要做同样的地址检查，避免被劫持后借下载通道探测内网
+	firstURL, e := url.Parse(u)
+	if e != nil || (firstURL.Scheme != "http" && firstURL.Scheme != "https") {
+		return nil, 0, errors.New("invalid download url")
+	}
+	if e := safeDownloadRedirect(&http.Request{URL: firstURL}, nil); e != nil {
+		return nil, 0, e
+	}
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return nil, 0, err
@@ -439,6 +474,11 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 		}, &resp); err != nil {
 			return err
 		}
+		// 必须在 switch 之前检查：下面的完成/冲突/失败分支都会提前 return，
+		// 放在后面会让业务错误被误判成成功。
+		if resp.ResCode != 0 {
+			return fmt.Errorf("查询任务 %s 失败: res_code=%d", taskID, resp.ResCode)
+		}
 		switch resp.TaskStatus {
 		case 4: // 完成
 			if resp.FailedCount > 0 {
@@ -449,9 +489,6 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 			return errors.New("存在同名文件冲突")
 		case 3, 5, -1: // 失败/取消/异常，不再空等到超时
 			return fmt.Errorf("任务 %s 失败 (status=%d)", taskID, resp.TaskStatus)
-		}
-		if resp.ResCode != 0 {
-			return fmt.Errorf("查询任务 %s 失败: res_code=%d", taskID, resp.ResCode)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("task %s timed out", taskID)

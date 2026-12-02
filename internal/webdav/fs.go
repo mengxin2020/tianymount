@@ -53,11 +53,9 @@ func invalidateWebDAVCache() {
 		dirListCache.Delete(k)
 		return true
 	})
-	dirListLocks.Range(func(k, _ interface{}) bool {
-		dirListLocks.Delete(k)
-		return true
-	})
-	atomic.StoreInt64(&pathCacheSize, 0)
+	atomic.StoreUint32(&pathCacheWrites, 0)
+	// 不清 dirListLocks：锁对象可能正被其他 goroutine 持有，
+	// 删除后新请求会拿到新锁，导致 singleflight 失效。
 }
 
 // invalidateCache 只清理当前空间/根目录下的缓存，避免一次写操作把另一个空间的缓存也清掉。
@@ -66,7 +64,6 @@ func (fs *FileSystem) invalidateCache() {
 	pathCache.Range(func(k, _ interface{}) bool {
 		if strings.HasPrefix(k.(string), prefix) {
 			pathCache.Delete(k)
-			atomic.AddInt64(&pathCacheSize, -1)
 		}
 		return true
 	})
@@ -135,7 +132,9 @@ const (
 	pathCacheMax   = 4096
 )
 
-var pathCacheSize int64
+// pathCacheWrites 仅用于触发周期性容量检查，不表示实际条目数，
+// 避免独立计数与 sync.Map 交错造成漂移（计数为负后容量控制永久失效）。
+var pathCacheWrites uint32
 
 type cachedObject struct {
 	id         string
@@ -147,12 +146,29 @@ type cachedObject struct {
 
 func storePathCache(key string, v cachedObject) {
 	v.at = time.Now()
-	if _, loaded := pathCache.LoadOrStore(key, v); !loaded {
-		if atomic.AddInt64(&pathCacheSize, 1) > pathCacheMax {
-			invalidateWebDAVCache()
+	pathCache.Store(key, v)
+	// 每 64 次写入遍历一次，清过期项并检查容量；整体失效而非维护易漂移的计数器
+	if atomic.AddUint32(&pathCacheWrites, 1)%64 != 0 {
+		return
+	}
+	now := time.Now()
+	count := 0
+	pathCache.Range(func(k, val interface{}) bool {
+		e := val.(cachedObject)
+		if now.Sub(e.at) >= objectCacheTTL {
+			pathCache.Delete(k)
+		} else {
+			count++
 		}
-	} else {
-		pathCache.Store(key, v)
+		return true
+	})
+	if count > pathCacheMax {
+		invalidateWebDAVCache()
+		// 锁表只在容量超限时顺带清理，避免日常失效删掉正在持有的锁
+		dirListLocks.Range(func(k, _ interface{}) bool {
+			dirListLocks.Delete(k)
+			return true
+		})
 	}
 }
 
@@ -526,6 +542,7 @@ func (f *file) Read(p []byte) (int, error) {
 }
 
 func (f *file) Seek(offset int64, whence int) (int64, error) {
+	// 第一段：只在 f.mu 下算出目标位置，处理“位置未变”的快速路径。
 	f.mu.Lock()
 	var target int64
 	switch whence {
@@ -547,7 +564,10 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 		f.mu.Unlock()
 		return target, nil
 	}
-	// 先看目标是否已在预取窗口里：命中则直接移动位置，不清缓存、不重新下载
+	f.mu.Unlock()
+
+	// 第二段：只持 chunkMu 查预取窗口，绝不持 f.mu 再去取 chunkMu。
+	// 预取 goroutine 的顺序是 chunkMu → f.mu，保持同序避免 AB-BA 死锁。
 	f.chunkMu.RLock()
 	hit := false
 	for _, c := range f.chunks {
@@ -557,6 +577,10 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 		}
 	}
 	f.chunkMu.RUnlock()
+
+	// 第三段：重新取 f.mu 执行状态变更。窗口在第二、三段之间变化不影响
+	// 正确性：命中变未命中只是多开一次流，未命中变命中则后续 Read 会缓存命中。
+	f.mu.Lock()
 	if hit {
 		if f.body != nil {
 			_ = f.body.Close()
@@ -644,11 +668,9 @@ func (w *writeFile) Read(p []byte) (int, error) { return 0, io.EOF }
 func (w *writeFile) Seek(offset int64, whence int) (int64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	pos, err := w.tmp.Seek(offset, whence)
-	if pos > w.size {
-		w.size = pos
-	}
-	return pos, err
+	// Seek 到文件尾之后并不会扩展文件，不能因此抬高 size；
+	// Stat 直接读取临时文件真实大小。
+	return w.tmp.Seek(offset, whence)
 }
 
 func (w *writeFile) Write(p []byte) (int, error) {
@@ -664,7 +686,13 @@ func (w *writeFile) Readdir(count int) ([]os.FileInfo, error) {
 }
 
 func (w *writeFile) Stat() (os.FileInfo, error) {
-	return &fileInfo{obj: &cloud189.File{ID: "", Name: path.Base(w.name), Size: w.size}, name: w.name}, nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	size := w.size
+	if st, err := w.tmp.Stat(); err == nil {
+		size = st.Size() // 以临时文件真实大小为准，Seek 越过末尾不会虚报
+	}
+	return &fileInfo{obj: &cloud189.File{ID: "", Name: path.Base(w.name), Size: size}, name: w.name}, nil
 }
 
 // fileInfo 实现 os.FileInfo

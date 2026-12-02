@@ -79,27 +79,34 @@ func newClient() *cloud189.Client {
 		fmt.Fprintln(os.Stderr, "初始化失败:", err)
 		os.Exit(1)
 	}
+	return c
+}
+
+// ensureAdminPassword 只在启动网页管理端时执行：纯 CLI 子命令（ls/fuse/login）
+// 不应该修改配置或输出敏感信息。
+func ensureAdminPassword(c *cloud189.Client) {
 	// FPK 安装向导写入的管理端密码通过环境变量注入；只在配置中为空时生效。
 	if p := os.Getenv("TIANYI_ADMIN_PASS"); p != "" && c.AdminPassword() == "" {
 		if err := c.SetAdminPassword(p); err != nil {
 			fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
 		}
 	}
-	// 管理端不允许无密码访问：历史配置或向导留空时自动生成一次性初始密码。
-	if c.AdminPassword() == "" {
-		b := make([]byte, 12)
-		if _, err := rand.Read(b); err != nil {
-			fmt.Fprintln(os.Stderr, "生成管理端密码失败:", err)
-			os.Exit(1)
-		}
-		pass := hex.EncodeToString(b)
-		if err := c.SetAdminPassword(pass); err != nil {
-			fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
-			os.Exit(1)
-		}
-		fmt.Fprintf(os.Stderr, "管理端初始密码（已写入 %s）: %s\n", cloud189.ConfigPath(), pass)
+	if c.AdminPassword() != "" {
+		return
 	}
-	return c
+	// 管理端不允许无密码访问：历史配置或向导留空时自动生成一次性初始密码。
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		fmt.Fprintln(os.Stderr, "生成管理端密码失败:", err)
+		os.Exit(1)
+	}
+	pass := hex.EncodeToString(b)
+	if err := c.SetAdminPassword(pass); err != nil {
+		fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
+		os.Exit(1)
+	}
+	// 不在日志中打印明文密码：日志可能被其他本地用户读取或被日志页回显。
+	fmt.Fprintf(os.Stderr, "已生成随机管理端初始密码并写入 %s，请从该文件读取 admin_pass 字段\n", cloud189.ConfigPath())
 }
 
 func loginCmd(args []string) {
@@ -171,6 +178,7 @@ func webdavCmd(args []string) {
 	_ = fs.Parse(args)
 
 	c := newClient()
+	ensureAdminPassword(c)
 	// 命令行显式指定的凭据写入配置，之后以配置为准（网页端可随时修改）
 	if *user != "" || *pass != "" {
 		du, dp := c.WebDAVCredentials()

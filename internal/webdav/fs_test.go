@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,6 +96,52 @@ func TestPrefetchSequentialReadMatchesSource(t *testing.T) {
 	}
 	if opens < 2 {
 		t.Fatalf("expected a fresh stream after cache window was exhausted, opens=%d", opens)
+	}
+}
+
+// Seek 与预取 goroutine 曾因锁顺序相反（mu→chunkMu vs chunkMu→mu）死锁。
+// 并发压测应在限定时间内完成，否则视为死锁。
+func TestConcurrentSeekAndPrefetchNoDeadlock(t *testing.T) {
+	data := make([]byte, 12*1024*1024)
+	f := &file{obj: &cloud189.File{ID: "f", Size: int64(len(data))}, size: int64(len(data))}
+	f.download = func(_ string, off int64) (io.ReadCloser, error) {
+		if off > int64(len(data)) {
+			off = int64(len(data))
+		}
+		return io.NopCloser(bytes.NewReader(data[off:])), nil
+	}
+	defer f.Close()
+
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				for j := 0; j < 100; j++ {
+					_, _ = f.Seek(int64((j*4097+g*12345)%len(data)), io.SeekStart)
+				}
+			}(g)
+		}
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				for j := 0; j < 40; j++ {
+					f.startPrefetch(int64((j*1024*1024 + g) % len(data)))
+					time.Sleep(time.Millisecond)
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Seek/prefetch deadlock detected")
 	}
 }
 

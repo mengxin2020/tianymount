@@ -59,33 +59,37 @@ func fileDigests(localPath string, size int64) (fileMD5, sliceMD5 string, err er
 	}
 	whole := md5.New()
 	r := io.TeeReader(f, whole)
+	var pieces []string
 	if count <= 1 {
+		// 单片分支必须走 TeeReader，保证 whole 与后续追加检测读同一个文件句柄
 		if _, err := io.CopyN(whole, f, size); err != nil {
 			return "", "", fmt.Errorf("读取文件失败: %w", err)
 		}
-		v := md5Upper(md5SumFromHash(whole))
-		return v, v, nil
-	}
-	pieces := make([]string, 0, count)
-	remaining := size
-	for remaining > 0 {
-		want := sliceSize
-		if remaining < want {
-			want = remaining
+	} else {
+		pieces = make([]string, 0, count)
+		remaining := size
+		for remaining > 0 {
+			want := sliceSize
+			if remaining < want {
+				want = remaining
+			}
+			part := md5.New()
+			if _, err := io.CopyN(part, r, want); err != nil {
+				return "", "", fmt.Errorf("读取文件失败: %w", err)
+			}
+			pieces = append(pieces, md5Upper(md5SumFromHash(part)))
+			remaining -= want
 		}
-		part := md5.New()
-		if _, err := io.CopyN(part, r, want); err != nil {
-			return "", "", fmt.Errorf("读取文件失败: %w", err)
-		}
-		pieces = append(pieces, md5Upper(md5SumFromHash(part)))
-		remaining -= want
 	}
-	// 检测上传过程中文件是否被追加，避免摘要与实际内容不一致
+	// 两个分支统一检测文件在 stat 之后是否被追加，避免摘要与实际内容不一致
 	var extra [1]byte
 	if n, e := f.Read(extra[:]); n > 0 || (e != nil && e != io.EOF) {
 		return "", "", errors.New("文件在上传过程中发生变化，请重试")
 	}
 	v := md5Upper(md5SumFromHash(whole))
+	if len(pieces) <= 1 {
+		return v, v, nil
+	}
 	sum := md5.Sum([]byte(strings.Join(pieces, "\n")))
 	return v, md5Upper(sum), nil
 }

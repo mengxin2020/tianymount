@@ -9,6 +9,8 @@ mkdir -p "$(dirname "${CONF}")" 2>/dev/null || true
     # %q 对单引号、反斜杠、换行等做 shell 安全转义，避免配置值被 source 时执行
     printf "WEBDAV_USER=%q\n" "${wizard_webdav_user:-}"
     printf "WEBDAV_PASS=%q\n" "${wizard_webdav_pass:-}"
+    # 与 install_callback 保持一致的字段，避免重新保存配置后管理密码丢失
+    printf "ADMIN_PASS=%q\n" "${wizard_admin_pass:-}"
 } > "${CONF}"
 chmod 600 "${CONF}" 2>/dev/null || true
 exit 0

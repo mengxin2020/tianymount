@@ -94,13 +94,12 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "admin":
+		// 管理端不允许无密码访问：清空密码会把自己锁在门外，直接拒绝。
 		if req.ClearAdminPass {
-			if err := a.client.SetAdminPassword(""); err != nil {
-				respondErr(w, http.StatusInternalServerError, err)
-				return
-			}
-			adminChanged = true
-		} else if req.AdminPass != "" {
+			respondErr(w, http.StatusBadRequest, errors.New("不能关闭管理密码保护"))
+			return
+		}
+		if req.AdminPass != "" {
 			if err := a.client.SetAdminPassword(req.AdminPass); err != nil {
 				respondErr(w, http.StatusInternalServerError, err)
 				return
@@ -168,21 +167,11 @@ func (a *Admin) apiBrowse(w http.ResponseWriter, r *http.Request) {
 	if parent == p {
 		parent = ""
 	}
+	// GET 接口不做写测试：创建临时文件会让跨站 GET 产生副作用。
+	// 实际可写性由挂载/上传时的错误反馈体现。
 	respondOK(w, map[string]interface{}{
-		"path":     p,
-		"parent":   parent,
-		"dirs":     dirs,
-		"writable": isWritableDir(p),
+		"path":   p,
+		"parent": parent,
+		"dirs":   dirs,
 	})
-}
-
-func isWritableDir(p string) bool {
-	f, err := os.CreateTemp(p, ".tianyi-w-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return true
 }

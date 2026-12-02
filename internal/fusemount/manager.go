@@ -30,6 +30,13 @@ type Manager struct {
 	since      time.Time
 	allowOther bool
 	lastErr    string
+	mounting   bool // 仅用于阻止并发挂载，不阻塞状态查询
+}
+
+func (m *Manager) setLastErr(err error) {
+	m.mu.Lock()
+	m.lastErr = err.Error()
+	m.mu.Unlock()
 }
 
 func NewManager(c *cloud189.Client, initialMountPoint string) *Manager {
@@ -73,12 +80,20 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 		return errors.New("系统未提供 /dev/fuse，无法使用 FUSE 挂载")
 	}
 
-	// 从检查到实际挂载全程持锁，避免并发两次挂载同时通过检查
+	// 只用一个短临界区阻止并发挂载；网络调用与实际 mount 不持锁，
+	// 避免管理页 FuseStatus 在挂载期间被阻塞数秒。
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.server != nil {
+	if m.server != nil || m.mounting {
+		m.mu.Unlock()
 		return errors.New("已经挂载，请先卸载")
 	}
+	m.mounting = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.mounting = false
+		m.mu.Unlock()
+	}()
 
 	// 先清理上次异常退出留下的挂载点（此时目录 Stat 会失败，不能先 MkdirAll）
 	if isMountPoint(mp) {
@@ -88,7 +103,7 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 		}
 		if isMountPoint(mp) {
 			err := fmt.Errorf("挂载点 %s 仍被占用，无法重新挂载", mp)
-			m.lastErr = err.Error()
+			m.setLastErr(err)
 			return err
 		}
 	}
@@ -113,7 +128,7 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 		}
 		rootID = obj.GetID()
 	}
-	root := &node{client: m.client, id: rootID, name: "/", isDir: true, path: rootPath}
+	root := &node{client: m.client, id: rootID, name: "/", isDir: true, path: rootPath, ino: inoOf(rootID)}
 	ttl := 30 * time.Second
 	opts := &fs.Options{
 		AttrTimeout:  &ttl,
@@ -127,15 +142,17 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 	}
 	server, err := fs.Mount(mp, root, opts)
 	if err != nil {
-		m.lastErr = err.Error()
+		m.setLastErr(err)
 		return fmt.Errorf("挂载失败: %w", err)
 	}
 
+	m.mu.Lock()
 	m.server = server
 	m.mountPoint = mp
 	m.since = time.Now()
 	m.allowOther = true
 	m.lastErr = ""
+	m.mu.Unlock()
 
 	go func(s *fuse.Server) {
 		s.Wait()

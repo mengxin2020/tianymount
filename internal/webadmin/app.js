@@ -343,7 +343,10 @@
         else if (act === 'dounmount') self.doUnmount();
       });
     });
-    this.search.addEventListener('input', function () { self.render(); });
+    // 搜索条件变化时清空勾选并重绘（只能有一个 input 监听，否则界面与选中状态不一致）
+    this.search.addEventListener('input', function () {
+      self.selected = {}; self.checkAll.checked = false; self.render();
+    });
 
     // 挂载弹层打开时刷新该空间的挂载状态
     var mountChip = self.el.querySelector('.qb-chip[data-pop^="mountPop"]');
@@ -378,10 +381,6 @@
         .then(function () { btn.disabled = false; });
     });
 
-    // 搜索条件变化时清空勾选，避免全选/批量操作命中搜索过滤后不可见的项
-    this.search.addEventListener('input', function () {
-      self.selected = {}; self.checkAll.checked = false;
-    });
     this.checkAll.addEventListener('change', function () {
       var on = this.checked, q = (self.search.value || '').trim().toLowerCase();
       self.selected = {};
@@ -720,7 +719,7 @@
   function browseDir(p) {
     api('/_admin/api/browse' + (p ? '?path=' + encodeURIComponent(p) : '')).then(function (d) {
       dirState.path = d.path;
-      $('#dirInfo').textContent = (d.writable ? '可写' : '不可写') + ' · ' + d.path;
+      $('#dirInfo').textContent = d.path;
       var parts = d.path.split('/').filter(Boolean);
       var crumb = '<a href="#" data-dir="/">根目录</a>';
       var acc = '';
@@ -802,20 +801,18 @@
 
   $('#formAdmin').addEventListener('submit', function (ev) {
     ev.preventDefault();
-    if (!$('#setAdminPass').value && !$('#setAdminClear').checked) {
-      toast('请输入新密码，或勾选关闭密码保护', true);
+    if (!$('#setAdminPass').value) {
+      toast('请输入新密码', true);
       return;
     }
     var btn = $('#btnSaveAdmin');
     btn.disabled = true;
     post('/_admin/api/settings', {
       scope: 'admin',
-      admin_pass: $('#setAdminPass').value,
-      clear_admin_pass: $('#setAdminClear').checked
+      admin_pass: $('#setAdminPass').value
     }).then(function (d) {
       toast(d.msg || '已保存');
       $('#setAdminPass').value = '';
-      $('#setAdminClear').checked = false;
       if (d.admin_changed) {
         setTimeout(function () { location.reload(); }, 800);
       } else {

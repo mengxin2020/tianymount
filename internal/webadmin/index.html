@@ -433,12 +433,11 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       <form class="card" id="formAdmin">
         <div class="card-head"><h2>管理页面密码</h2><span class="hint">保护文件管理入口</span></div>
         <label>新密码<input id="setAdminPass" type="password" placeholder="留空表示不修改"></label>
-        <label class="check"><input type="checkbox" id="setAdminClear"> 关闭密码保护</label>
         <div class="row">
           <button class="btn" type="submit" id="btnSaveAdmin">保存</button>
           <button class="btn ghost" id="btnAdminLogout" type="button" hidden>退出管理登录</button>
         </div>
-        <p class="hint">开启后打开本页面只需输入密码，不需要账号。忘记密码可 SSH 到 NAS 编辑配置文件重置。</p>
+        <p class="hint">打开本页面只需输入密码，不需要账号。管理端不允许关闭密码保护；忘记密码可 SSH 到 NAS 编辑配置文件，或重启服务查看日志中的初始密码。</p>
       </form>
     </div>
 

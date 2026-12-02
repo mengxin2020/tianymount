@@ -32,6 +32,9 @@ type node struct {
 	size   int64
 	mtime  time.Time
 	path   string
+	// ino 在 NewInode 时固定，之后不随 id 变化，避免 StableAttr.Ino 与
+	// fillAttr 报告的 Ino 不一致（上传后 id 会变）。
+	ino uint64
 }
 
 func (n *node) isDirectory() bool {
@@ -129,18 +132,17 @@ func invalidateDirCache(c *cloud189.Client, ids ...string) {
 		for k := range dirCache.m {
 			if k.client == c {
 				delete(dirCache.m, k)
-				dirCacheLocks.Delete(k)
 			}
 		}
 		dirCache.Unlock()
 		return
 	}
 	for _, id := range ids {
-		k := cacheKey{client: c, id: id}
-		delete(dirCache.m, k)
-		dirCacheLocks.Delete(k)
+		delete(dirCache.m, cacheKey{client: c, id: id})
 	}
 	dirCache.Unlock()
+	// 不删除 dirCacheLocks：锁对象可能被其他 goroutine 持有，
+	// 删除后新请求会创建新锁，singleflight 语义失效。
 }
 
 func childPathOf(n *node, name string) string {
@@ -184,7 +186,7 @@ func inoOf(id string) uint64 {
 
 func (n *node) fillAttr(a *fuse.Attr) {
 	n.mu.RLock()
-	mode, size, mtime, id := n.modeLocked(), n.size, n.mtime, n.id
+	mode, size, mtime, id, ino := n.modeLocked(), n.size, n.mtime, n.id, n.ino
 	n.mu.RUnlock()
 	a.Mode = mode
 	a.Size = uint64(size)
@@ -192,7 +194,10 @@ func (n *node) fillAttr(a *fuse.Attr) {
 		mtime = time.Now()
 	}
 	a.Mtime = uint64(mtime.Unix())
-	a.Ino = inoOf(id)
+	if ino == 0 {
+		ino = inoOf(id)
+	}
+	a.Ino = ino
 }
 
 func (n *node) attr(out *fuse.AttrOut) { n.fillAttr(&out.Attr) }
@@ -225,9 +230,11 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 	if size, ok := in.GetSize(); ok {
 		n.setSize(int64(size))
 		if wf, ok := f.(*createFile); ok {
+			wf.mu.Lock()
 			if err := wf.tmp.Truncate(int64(size)); err == nil {
 				wf.size = int64(size)
 			}
+			wf.mu.Unlock()
 		}
 	}
 	if mt, ok := in.GetMTime(); ok && !mt.IsZero() {
@@ -272,9 +279,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		client: n.client, id: found.GetID(), name: name,
 		isDir: found.IsDir(), size: found.GetSize(),
 		mtime: cloud189.ParseModifyTime(found.GetModifyTime()), path: childPathOf(n, name),
+		ino: inoOf(found.GetID()),
 	}
 	child.fillAttr(&out.Attr)
-	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
+	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: child.ino}), fs.OK
 }
 
 // Readdir 列出目录：一次 API（或命中缓存），并把子项预建进 inode，
@@ -300,6 +308,7 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 			client: n.client, id: obj.GetID(), name: name,
 			isDir: obj.IsDir(), size: obj.GetSize(),
 			mtime: cloud189.ParseModifyTime(obj.GetModifyTime()), path: childPathOf(n, name),
+			ino: inoOf(obj.GetID()),
 		}
 		inode := n.GetChild(name)
 		if inode != nil {
@@ -307,7 +316,7 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 				old.setMeta(child.id, child.size, child.isDir, child.mtime, child.path)
 			}
 		} else {
-			inode = n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)})
+			inode = n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: child.ino})
 		}
 		_ = n.AddChild(name, inode, true)
 		entries = append(entries, fuse.DirEntry{Name: name, Mode: mode, Ino: inoOf(obj.GetID())})
@@ -367,9 +376,11 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		return nil, nil, 0, syscall.EIO
 	}
 	invalidateDirCache(n.client, parentID)
-	child := &node{client: n.client, name: name, path: childPath}
+	// 新文件还没有云端 id，临时用路径派生 inode；上传成功后 id 变化但 ino 保持不变，
+	// fillAttr/StableAttr 始终一致。
+	child := &node{client: n.client, name: name, path: childPath, ino: inoOf(childPath)}
 	wf.owner = child
-	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(childPath)})
+	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: child.ino})
 	return inode, wf, 0, fs.OK
 }
 
@@ -394,8 +405,8 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	if err != nil {
 		return nil, syscall.EIO
 	}
-	child := &node{client: n.client, id: obj.GetID(), name: name, isDir: true, mtime: cloud189.ParseModifyTime(obj.GetModifyTime()), path: childPath}
-	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: inoOf(child.id)}), fs.OK
+	child := &node{client: n.client, id: obj.GetID(), name: name, isDir: true, mtime: cloud189.ParseModifyTime(obj.GetModifyTime()), path: childPath, ino: inoOf(obj.GetID())}
+	return n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: child.ino}), fs.OK
 }
 
 // Unlink 删除文件或空目录（底层批量删除接口对目录会递归删除）
@@ -425,14 +436,26 @@ func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	if parentPath != "" {
 		childPath = parentPath + "/" + name
 	}
-	obj, err := n.client.GetByPath(childPath)
+	// 判空必须绕过 pathCache/listCache：底层 Remove 对目录是递归删除，
+	// 若命中 30s 前的空目录缓存，会把外部设备刚写入的文件一起删掉。
+	parentObjs, err := n.client.ListUncached(parentID)
 	if err != nil {
 		return errnoFromErr(err)
 	}
-	if !obj.IsDir() {
+	var child cloud189.Object
+	for _, o := range parentObjs {
+		if o.GetName() == name {
+			child = o
+			break
+		}
+	}
+	if child == nil {
+		return syscall.ENOENT
+	}
+	if !child.IsDir() {
 		return syscall.ENOTDIR
 	}
-	children, err := n.client.List(obj.GetID())
+	children, err := n.client.ListUncached(child.GetID())
 	if err != nil {
 		return errnoFromErr(err)
 	}
@@ -442,7 +465,7 @@ func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	if err := n.client.Remove(childPath); err != nil {
 		return errnoFromErr(err)
 	}
-	invalidateDirCache(n.client, parentID, obj.GetID())
+	invalidateDirCache(n.client, parentID, child.GetID())
 	return fs.OK
 }
 

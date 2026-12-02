@@ -232,6 +232,11 @@ func (a *Admin) guard(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(w, r)
+		// 管理端写操作后清主客户端缓存：派生客户端与 WebDAV/FUSE 的缓存彼此独立，
+		// 只清当前派生实例会让主上下文在 TTL 内继续返回旧目录/直链。
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			a.client.InvalidateCaches()
+		}
 	}
 }
 
