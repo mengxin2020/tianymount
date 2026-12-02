@@ -65,6 +65,17 @@
 
 FUSE 挂载默认开启 `allow_other`，并放开目录/文件权限，以便飞牛文件管理器以普通用户身份读写。
 
+### 关于飞牛应用中心的文件授权
+
+fnOS 1.2 及以上的应用中心使用 Windows ACL / Trim ACL 管理「可访问文件」。FUSE 挂载点对外表现为普通 POSIX ACL 路径，因此**不能直接在应用中心的「可访问文件」中单独添加 FUSE 挂载目录**，会提示 `POSIX ACL paths do not support application authorization or wizard configuration`。
+
+这属于 fnOS 的权限机制限制，不是 `chmod 777` 或 `allow_other` 能解决的问题。若需要让「飞牛音乐」等应用读取天翼云盘文件，请优先使用以下方式：
+
+1. 在飞牛「文件管理 → 远程挂载 → WebDAV」中挂载本服务的 `5255` 端口，再把该远程挂载目录授权给应用；
+2. 将 FUSE 挂载到目标应用**已经授权**的文件夹内，并把该已授权文件夹作为应用的媒体库路径。
+
+FUSE 挂载点本身仍可通过飞牛文件管理器、SSH/命令行和第三方工具直接访问。
+
 ## 环境变量
 
 | 变量 | 说明 | 默认值 |
