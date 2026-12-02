@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,15 +18,16 @@ import (
 
 // Client 天翼云 API 客户端
 type Client struct {
-	mu         sync.RWMutex
+	// mu 由 ForSpace 派生的客户端共享：它们共用同一个 *TokenInfo，
+	// 若各用一把锁，刷新 token 时会写同一块内存而产生数据竞争。
+	mu         *sync.RWMutex
 	cfg        *Config
 	token      *TokenInfo
 	client     *resty.Client
-	http       *http.Client
-	stream     *http.Client // 无总超时，用于大文件上传/下载
+	stream     *http.Client // 无总超时，但连接/响应头有超时，用于大文件上传/下载
 	baseParams *BaseLoginParam
-	// PathCache 路径→fileId 缓存
-	pathCache map[string]string
+	// PathCache 路径→fileId 缓存（带 TTL 与容量上限）
+	pathCache map[string]pathCacheEntry
 	// DownloadCache fileId→下载直链缓存（FUSE 顺序读/随机 seek 避免每次打 API）
 	downloadCache map[string]downloadLink
 	// ListCache parentID→目录列表缓存（WebDAV/FUSE 共享，避免重复分页拉取）
@@ -44,10 +45,28 @@ type listCacheEntry struct {
 	at      time.Time
 }
 
+type pathCacheEntry struct {
+	id string
+	at time.Time
+}
+
 const (
-	listCacheTTL = 30 * time.Second
-	listCacheMax = 256
+	listCacheTTL    = 30 * time.Second
+	listCacheMax    = 256
+	pathCacheTTL    = 5 * time.Minute
+	pathCacheMax    = 1024
+	maxAuthRetry    = 3 // RefreshSession/RefreshToken 互相重试的最大次数
+	maxSessionRetry = 2 // 单个请求遇会话失效时最多刷新重试次数
 )
+
+// newStreamClient 为流媒体构造 HTTP 客户端：不设总超时（大文件传输可能持续很久），
+// 但限制连接等待与响应头等待，避免网络停滞时永久挂起。
+func newStreamClient(jar http.CookieJar) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport, Jar: jar} // 无总超时：大文件传输不受时长限制
+}
 
 type BaseLoginParam struct {
 	Lt      string
@@ -58,11 +77,20 @@ type BaseLoginParam struct {
 
 func New(cfg *Config) (*Client, error) {
 	if cfg == nil {
-		cfg, _ = LoadConfig()
+		var err error
+		cfg, err = LoadConfig()
+		if err != nil {
+			return nil, fmt.Errorf("加载配置失败: %w", err)
+		}
+		if cfg == nil {
+			return nil, errors.New("配置为空")
+		}
 	}
 	if cfg.UserFinger == "" {
 		cfg.UserFinger = fmt.Sprint(time.Now().UnixNano() % 10000000000)
-		_ = cfg.Save()
+		if err := cfg.Save(); err != nil {
+			fmt.Fprintln(os.Stderr, "[cloud189] 保存设备指纹失败:", err)
+		}
 	}
 	jar, _ := cookiejar.New(nil)
 	restyClient := resty.New().
@@ -73,11 +101,11 @@ func New(cfg *Config) (*Client, error) {
 		SetTimeout(60 * time.Second)
 
 	c := &Client{
+		mu:            &sync.RWMutex{},
 		cfg:           cfg,
 		client:        restyClient,
-		http:          &http.Client{Jar: jar, Timeout: 60 * time.Second},
-		stream:        &http.Client{Jar: jar},
-		pathCache:     make(map[string]string),
+		stream:        newStreamClient(jar),
+		pathCache:     make(map[string]pathCacheEntry),
 		downloadCache: make(map[string]downloadLink),
 		listCache:     make(map[string]listCacheEntry),
 	}
@@ -90,32 +118,55 @@ func New(cfg *Config) (*Client, error) {
 			}
 		}
 	} else if cfg.RefreshToken != "" {
-		_ = c.RefreshToken()
+		if err := c.RefreshToken(); err != nil {
+			fmt.Fprintln(os.Stderr, "[cloud189] 刷新 token 失败，请重新登录:", err)
+		}
 	}
 	return c, nil
 }
 
-func (c *Client) Config() *Config { return c.cfg }
+// Config 返回配置的快照，避免调用方无锁读写内部配置。
+func (c *Client) Config() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return *c.cfg
+}
+
+// familyID 安全读取当前家庭云 ID
+func (c *Client) familyID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.FamilyID
+}
+
+// saveConfig 在锁内保存配置，保证写入与落盘顺序一致。
+func (c *Client) saveConfig() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.Save()
+}
 
 // ForSpace 派生一个指定云空间的客户端上下文。
 // 共享 token/HTTP 客户端与登录态（token 指针共享，刷新对两个上下文同时生效），
 // 但使用独立的 cfg 与缓存，使个人云与家庭云可以同时浏览、互不污染。
 func (c *Client) ForSpace(space, familyID string) *Client {
 	cc := &Client{
+		mu:            c.mu, // 与主客户端共享锁，保护共享的 token 对象
 		client:        c.client,
-		http:          c.http,
 		stream:        c.stream,
 		baseParams:    c.baseParams,
-		pathCache:     make(map[string]string),
+		pathCache:     make(map[string]pathCacheEntry),
 		downloadCache: make(map[string]downloadLink),
 		listCache:     make(map[string]listCacheEntry),
 	}
 	// 复制配置，避免 SetSpace 写回主配置；只调整云空间字段
+	c.mu.RLock()
 	cfg := *c.cfg
+	c.mu.RUnlock()
 	cfg.CloudSpace = space
 	cfg.FamilyID = familyID
 	// 家庭云与个人云文件树不同，个人云的根目录（如 nas）不适用于家庭云
-	if space == "family" {
+	if strings.EqualFold(space, "family") {
 		cfg.FileRootPath = ""
 	}
 	cc.cfg = &cfg
@@ -165,7 +216,7 @@ func (c *Client) withFamily(p Params) Params {
 	if p == nil {
 		p = Params{}
 	}
-	p["familyId"] = c.cfg.FamilyID
+	p["familyId"] = c.familyID()
 	return p
 }
 
@@ -191,8 +242,8 @@ type familyListResp struct {
 // familyRequest 用家庭云 session 签名发请求（获取家庭列表时还没切到家庭云模式，
 // 但接口本身要求 family session，故显式指定）
 func (c *Client) familyRequest(rawURL, method string, params Params, result interface{}) ([]byte, error) {
-	t := c.getTokenInfo()
-	if t == nil {
+	t := c.tokenSnapshot()
+	if t.AccessToken == "" && t.SessionKey == "" {
 		return nil, errors.New("not logged in")
 	}
 	sk, ss := t.FamilySessionKey, t.FamilySessionSecret
@@ -200,7 +251,7 @@ func (c *Client) familyRequest(rawURL, method string, params Params, result inte
 		if err := c.RefreshSession(); err != nil {
 			return nil, err
 		}
-		t = c.getTokenInfo()
+		t = c.tokenSnapshot()
 		sk, ss = t.FamilySessionKey, t.FamilySessionSecret
 	}
 	date := time.Now().UTC().Format(http.TimeFormat)
@@ -252,16 +303,18 @@ func (c *Client) SetSpace(space, familyID string) error {
 	c.mu.Lock()
 	c.cfg.CloudSpace = space
 	c.cfg.FamilyID = familyID
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	// 切换空间后清掉路径/直链缓存，避免混入另一个空间的数据
+	// 切换空间后清掉全部缓存，避免混入另一个空间的数据
 	c.clearCaches()
-	return c.cfg.Save()
+	return err
 }
 
 func (c *Client) clearCaches() {
 	c.cacheMu.Lock()
-	c.pathCache = make(map[string]string)
+	c.pathCache = make(map[string]pathCacheEntry)
 	c.downloadCache = make(map[string]downloadLink)
+	c.listCache = make(map[string]listCacheEntry)
 	c.cacheMu.Unlock()
 }
 
@@ -303,8 +356,9 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 	c.applyToken(TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken})
 	c.mu.Lock()
 	c.cfg.AccessToken, c.cfg.RefreshToken = accessToken, refreshToken
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	if err := c.cfg.Save(); err != nil {
+	if err != nil {
 		return err
 	}
 	if accessToken != "" {
@@ -327,16 +381,19 @@ func (c *Client) Logout() error {
 		c.token = nil
 	}
 	c.cfg.AccessToken, c.cfg.RefreshToken = "", ""
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	c.clearCaches()
+	return err
 }
 
 // SetWebDAVCredentials 更新 WebDAV 访问凭据
 func (c *Client) SetWebDAVCredentials(user, pass string) error {
 	c.mu.Lock()
 	c.cfg.WebDAVUser, c.cfg.WebDAVPass = user, pass
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // WebDAVCredentials 读取当前 WebDAV 访问凭据
@@ -350,8 +407,9 @@ func (c *Client) WebDAVCredentials() (user, pass string) {
 func (c *Client) SetAdminPassword(pass string) error {
 	c.mu.Lock()
 	c.cfg.AdminPass = pass
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // AdminPassword 读取管理页面访问密码
@@ -372,8 +430,9 @@ func (c *Client) WebDAVEnabled() bool {
 func (c *Client) SetWebDAVEnabled(enabled bool) error {
 	c.mu.Lock()
 	c.cfg.WebDAVDisabled = !enabled
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // FamilyEnabled 当前是否启用家庭云
@@ -390,8 +449,9 @@ func (c *Client) SetFamilyEnabled(enabled bool) error {
 	if !enabled {
 		c.cfg.CloudSpace = ""
 	}
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // FileSettings 读取统一根目录与只读设置
@@ -412,8 +472,9 @@ func (c *Client) FileReadOnly() bool {
 func (c *Client) SetPathSettings(fileRoot string, readOnly bool) error {
 	c.mu.Lock()
 	c.cfg.FileRootPath, c.cfg.FileRootReadOnly = fileRoot, readOnly
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // FuseSettings 读取 FUSE 挂载配置
@@ -427,8 +488,9 @@ func (c *Client) FuseSettings() (mountPoint string, allowOther, auto bool) {
 func (c *Client) SetFuseSettings(mountPoint string, allowOther, auto bool) error {
 	c.mu.Lock()
 	c.cfg.FuseMountPoint, c.cfg.FuseAllowOther, c.cfg.FuseAuto = mountPoint, allowOther, auto
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // FamilyFuseSettings 家庭云独立挂载配置
@@ -441,8 +503,9 @@ func (c *Client) FamilyFuseSettings() (mountPoint string, allowOther bool) {
 func (c *Client) SetFamilyFuseSettings(mountPoint string, allowOther bool) error {
 	c.mu.Lock()
 	c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther = mountPoint, allowOther
+	err := c.cfg.Save()
 	c.mu.Unlock()
-	return c.cfg.Save()
+	return err
 }
 
 // applyToken 原地更新 token，保持 ForSpace 派生客户端共享的指针不变。
@@ -454,6 +517,8 @@ func (c *Client) applyToken(token TokenInfo) {
 		*c.token = token
 	}
 	c.mu.Unlock()
+	// 账号切换后旧的路径/列表/直链缓存全部失效
+	c.clearCaches()
 }
 
 func (c *Client) saveTokens() {
@@ -462,18 +527,18 @@ func (c *Client) saveTokens() {
 		c.cfg.AccessToken = c.token.AccessToken
 		c.cfg.RefreshToken = c.token.RefreshToken
 	}
-	c.mu.Unlock()
 	_ = c.cfg.Save()
+	c.mu.Unlock()
 }
 
 // RefreshSession 用 accessToken 换取 sessionKey/sessionSecret
-func (c *Client) RefreshSession() error {
-	c.mu.RLock()
-	at := ""
-	if c.token != nil {
-		at = c.token.AccessToken
-	}
-	c.mu.RUnlock()
+func (c *Client) RefreshSession() error { return c.refreshSession(0) }
+
+// refreshSession depth 限制 RefreshSession/RefreshToken 互相重试的次数，
+// 避免服务端持续返回无效 token 时无限递归导致栈溢出。
+func (c *Client) refreshSession(depth int) error {
+	t := c.tokenSnapshot()
+	at := t.AccessToken
 	if at == "" {
 		return errors.New("no access token")
 	}
@@ -494,7 +559,10 @@ func (c *Client) RefreshSession() error {
 	}
 	if erron.HasError() {
 		if strings.Contains(erron.ErrorText(), "InvalidOpenToken") || strings.Contains(erron.ResCode, "UserInvalidOpenToken") {
-			return c.RefreshToken()
+			if depth >= maxAuthRetry {
+				return errors.New("刷新 token 重试次数超限")
+			}
+			return c.refreshToken(depth + 1)
 		}
 		return errors.New(erron.ErrorText())
 	}
@@ -518,15 +586,12 @@ func (c *Client) RefreshSession() error {
 }
 
 // RefreshToken 用 refreshToken 换取新的 accessToken
-func (c *Client) RefreshToken() error {
-	c.mu.RLock()
-	rt := ""
-	if c.token != nil {
-		rt = c.token.RefreshToken
-	}
-	c.mu.RUnlock()
+func (c *Client) RefreshToken() error { return c.refreshToken(0) }
+
+func (c *Client) refreshToken(depth int) error {
+	rt := c.tokenSnapshot().RefreshToken
 	if rt == "" {
-		rt = c.cfg.RefreshToken
+		rt = c.Config().RefreshToken
 	}
 	if rt == "" {
 		return errors.New("no refresh token")
@@ -559,18 +624,31 @@ func (c *Client) RefreshToken() error {
 	c.token.RefreshToken = resp.RefreshToken
 	c.mu.Unlock()
 	c.saveTokens()
-	return c.RefreshSession()
+	if depth >= maxAuthRetry {
+		return errors.New("刷新 session 重试次数超限")
+	}
+	return c.refreshSession(depth + 1)
 }
 
-func (c *Client) getTokenInfo() *TokenInfo {
+// tokenSnapshot 在锁内复制 token，调用方读写副本不会产生数据竞争。
+func (c *Client) tokenSnapshot() TokenInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.token
+	if c.token == nil {
+		return TokenInfo{}
+	}
+	return *c.token
+}
+
+// getTokenInfo 保留给已有调用方；返回快照指针而非内部指针。
+func (c *Client) getTokenInfo() *TokenInfo {
+	t := c.tokenSnapshot()
+	return &t
 }
 
 func (c *Client) signatureHeader(fullURL, method, params string) map[string]string {
-	t := c.getTokenInfo()
-	if t == nil {
+	t := c.tokenSnapshot()
+	if t.AccessToken == "" && t.SessionKey == "" {
 		return nil
 	}
 	date := time.Now().UTC().Format(http.TimeFormat)
@@ -581,10 +659,8 @@ func (c *Client) signatureHeader(fullURL, method, params string) map[string]stri
 		if sessionKey == "" || sessionSecret == "" {
 			// 缓存的 token 里没有 family session（旧版登录时未保存），需重新获取 session
 			if err := c.RefreshSession(); err == nil {
-				t = c.getTokenInfo()
-				if t != nil {
-					sessionKey, sessionSecret = t.FamilySessionKey, t.FamilySessionSecret
-				}
+				t = c.tokenSnapshot()
+				sessionKey, sessionSecret = t.FamilySessionKey, t.FamilySessionSecret
 			}
 		}
 	}
@@ -598,8 +674,14 @@ func (c *Client) signatureHeader(fullURL, method, params string) map[string]stri
 
 // request 带签名、会话自动刷新的请求
 func (c *Client) request(rawURL, method string, params Params, result interface{}, callback func(*resty.Request)) ([]byte, error) {
-	t := c.getTokenInfo()
-	if t == nil || t.SessionSecret == "" {
+	return c.requestWithRetry(rawURL, method, params, result, callback, 0)
+}
+
+// requestWithRetry 限制会话失效后的刷新重试次数，避免无界递归。
+func (c *Client) requestWithRetry(rawURL, method string, params Params, result interface{}, callback func(*resty.Request), retries int) ([]byte, error) {
+	t := c.tokenSnapshot()
+	hasSession := t.SessionSecret != "" || t.FamilySessionSecret != ""
+	if !hasSession {
 		return nil, errors.New("not logged in")
 	}
 	req := c.client.R().SetQueryParams(clientSuffix())
@@ -624,10 +706,13 @@ func (c *Client) request(rawURL, method string, params Params, result interface{
 	}
 	body := res.Body()
 	if strings.Contains(string(body), "userSessionBO is null") || strings.Contains(string(body), "InvalidSessionKey") {
+		if retries >= maxSessionRetry {
+			return nil, errors.New("会话刷新重试次数超限")
+		}
 		if err := c.RefreshSession(); err != nil {
 			return nil, err
 		}
-		return c.request(rawURL, method, params, result, callback)
+		return c.requestWithRetry(rawURL, method, params, result, callback, retries+1)
 	}
 	if erron.HasError() {
 		return nil, errors.New(erron.ErrorText())
@@ -643,9 +728,12 @@ func (c *Client) get(rawURL string, params Params, result interface{}) ([]byte, 
 // 并把加密串纳入签名。upload.cloud.189.cn 的 CAS 秒传接口要求这种方式，
 // 明文 query + 签名会返回 signature check false。
 func (c *Client) getEncrypted(rawURL string, params Params, result interface{}) ([]byte, error) {
-	t := c.getTokenInfo()
-	if t == nil || t.SessionSecret == "" {
+	t := c.tokenSnapshot()
+	if t.SessionSecret == "" {
 		return nil, errors.New("not logged in")
+	}
+	if len(t.SessionSecret) < 16 {
+		return nil, errors.New("session secret 长度不足，请重新登录")
 	}
 	keys := make([]string, 0, len(params))
 	for k := range params {
@@ -726,11 +814,14 @@ func (c *Client) getSessionByRedirectURL(redirectURL string) error {
 
 func (c *Client) initBaseParams() (*BaseLoginParam, error) {
 	jar, _ := cookiejar.New(nil)
-	if c.cfg.DeviceID != "" {
+	cfg := c.Config()
+	if cfg.DeviceID != "" {
 		u, _ := url.Parse(AuthURL)
-		jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: c.cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
+		jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
 	}
+	// resty 与 stream 必须共用同一个 jar，否则登录后下载/上传使用的 cookie 容器仍是旧的
 	c.client.SetCookieJar(jar)
+	c.stream.Jar = jar
 
 	res, err := c.client.R().
 		SetQueryParams(map[string]string{
@@ -777,7 +868,7 @@ func (c *Client) loginHeaders(p BaseLoginParam) map[string]string {
 	return map[string]string{
 		"REQID":       p.ReqId,
 		"lt":          p.Lt,
-		"user-finger": c.cfg.UserFinger,
+		"user-finger": c.Config().UserFinger,
 		"Referer":     p.Referer,
 	}
 }
@@ -822,8 +913,10 @@ func (c *Client) QRLogin(onQRCode func(qrContent string) error, timeout time.Dur
 		last = state.Status
 		switch state.Status {
 		case 0:
+			c.mu.Lock()
 			c.cfg.LoginType = "qrcode"
 			_ = c.cfg.Save()
+			c.mu.Unlock()
 			return c.getSessionByRedirectURL(state.RedirectURL)
 		case -106, -11002: // 等待扫描 / 等待确认
 		case -134:
@@ -944,10 +1037,12 @@ func (c *Client) PasswordLogin(username, password, vcode string) error {
 		return errors.New("login failed: no toUrl")
 	}
 	// 密码只用于换取 token，不持久化；token 失效后提示用户重新登录。
+	c.mu.Lock()
 	c.cfg.LoginType = "password"
 	c.cfg.Username = ""
 	c.cfg.Password = ""
 	_ = c.cfg.Save()
+	c.mu.Unlock()
 	return c.getSessionByRedirectURL(loginResp.ToUrl)
 }
 
@@ -956,7 +1051,8 @@ func (c *Client) ensureLogin() error {
 	if c.IsLoggedIn() {
 		return nil
 	}
-	if c.cfg.AccessToken != "" || c.cfg.RefreshToken != "" {
+	cfg := c.Config()
+	if cfg.AccessToken != "" || cfg.RefreshToken != "" {
 		if err := c.RefreshSession(); err == nil && c.IsLoggedIn() {
 			return nil
 		}
@@ -964,23 +1060,8 @@ func (c *Client) ensureLogin() error {
 			return nil
 		}
 	}
-	if c.cfg.Username != "" && c.cfg.Password != "" {
-		return c.PasswordLogin(c.cfg.Username, c.cfg.Password, "")
+	if cfg.Username != "" && cfg.Password != "" {
+		return c.PasswordLogin(cfg.Username, cfg.Password, "")
 	}
 	return errors.New("not logged in: run 'tianyi-mount login' first")
-}
-
-// parseSize 兼容服务端返回的字符串/数字
-func parseSize(v interface{}) int64 {
-	switch x := v.(type) {
-	case float64:
-		return int64(x)
-	case json.Number:
-		n, _ := x.Int64()
-		return n
-	case string:
-		n, _ := strconv.ParseInt(x, 10, 64)
-		return n
-	}
-	return 0
 }

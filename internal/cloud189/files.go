@@ -5,11 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+// cachePath 写入路径缓存，带 TTL 与容量上限（按写入时间淘汰最旧项）。
+func (c *Client) cachePath(path, id string) {
+	c.cacheMu.Lock()
+	if len(c.pathCache) >= pathCacheMax {
+		var oldest string
+		var oldestAt time.Time
+		for k, e := range c.pathCache {
+			if time.Since(e.at) >= pathCacheTTL {
+				oldest = k
+				break
+			}
+			if oldest == "" || e.at.Before(oldestAt) {
+				oldest, oldestAt = k, e.at
+			}
+		}
+		delete(c.pathCache, oldest)
+	}
+	c.pathCache[path] = pathCacheEntry{id: id, at: time.Now()}
+	c.cacheMu.Unlock()
+}
+
+// cachedPath 读取路径缓存；过期条目视为未命中。
+func (c *Client) cachedPath(path string) (string, bool) {
+	c.cacheMu.RLock()
+	e, ok := c.pathCache[path]
+	c.cacheMu.RUnlock()
+	if !ok || time.Since(e.at) >= pathCacheTTL {
+		return "", false
+	}
+	return e.id, true
+}
 
 // List 列出目录内容。短期缓存避免 WebDAV/FUSE 重复分页拉取同一大目录。
 func (c *Client) List(parentID string) ([]Object, error) {
@@ -17,6 +50,13 @@ func (c *Client) List(parentID string) ([]Object, error) {
 	if e, ok := c.listCache[parentID]; ok && time.Since(e.at) < listCacheTTL {
 		objects := e.objects
 		c.cacheMu.RUnlock()
+		// 命中时刷新时间戳，使淘汰策略接近 LRU 而非 FIFO
+		c.cacheMu.Lock()
+		if cur, ok := c.listCache[parentID]; ok {
+			cur.at = time.Now()
+			c.listCache[parentID] = cur
+		}
+		c.cacheMu.Unlock()
 		return objects, nil
 	}
 	c.cacheMu.RUnlock()
@@ -41,13 +81,8 @@ func (c *Client) List(parentID string) ([]Object, error) {
 	return objects, nil
 }
 
-// invalidateListCache 写操作后清空目录列表与路径缓存。
-func (c *Client) invalidateListCache() {
-	c.cacheMu.Lock()
-	c.listCache = make(map[string]listCacheEntry)
-	c.pathCache = make(map[string]string)
-	c.cacheMu.Unlock()
-}
+// invalidateListCache 写操作后清空全部缓存，避免旧的直链/路径残留。
+func (c *Client) invalidateListCache() { c.clearCaches() }
 
 func (c *Client) listUncached(parentID string) ([]Object, error) {
 	if err := c.ensureLogin(); err != nil {
@@ -216,6 +251,19 @@ func (c *Client) DownloadFrom(fileID string, offset int64) (io.ReadCloser, error
 	return body, nil
 }
 
+// safeDownloadRedirect 限制重定向次数，并拒绝指向本机/内网 IP 字面量的 Location，
+// 避免云端返回的直链被劫持后借下载通道探测内网。
+func safeDownloadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 2 {
+		return errors.New("download redirect limit exceeded")
+	}
+	if ip := net.ParseIP(req.URL.Hostname()); ip != nil &&
+		(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
+		return errors.New("download redirect to private address rejected")
+	}
+	return nil
+}
+
 // openDownload 请求直链并跟随一次 302，返回响应体、状态码
 func (c *Client) openDownload(u string, offset int64) (io.ReadCloser, int, error) {
 	req, err := http.NewRequest(http.MethodGet, u, nil)
@@ -246,6 +294,13 @@ func (c *Client) openDownload(u string, offset int64) (io.ReadCloser, int, error
 		if loc == "" {
 			return nil, status, fmt.Errorf("redirect without location: HTTP %d", status)
 		}
+		locURL, e := url.Parse(loc)
+		if e != nil || (locURL.Scheme != "http" && locURL.Scheme != "https") {
+			return nil, status, errors.New("invalid redirect location")
+		}
+		if e := safeDownloadRedirect(&http.Request{URL: locURL}, nil); e != nil {
+			return nil, status, e
+		}
 		req2, e := http.NewRequest(http.MethodGet, loc, nil)
 		if e != nil {
 			return nil, status, e
@@ -254,7 +309,13 @@ func (c *Client) openDownload(u string, offset int64) (io.ReadCloser, int, error
 		if offset > 0 {
 			req2.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}
-		resp, err = c.stream.Do(req2)
+		// 第二段使用受限的客户端：允许 CDN 的一跳重定向，但不跟随到内网地址
+		redirectClient := &http.Client{
+			Transport:     c.stream.Transport,
+			Jar:           c.stream.Jar,
+			CheckRedirect: safeDownloadRedirect,
+		}
+		resp, err = redirectClient.Do(req2)
 		if err != nil {
 			return nil, status, err
 		}
@@ -282,10 +343,13 @@ func (c *Client) Mkdir(path string) error {
 	path = strings.Trim(path, "/")
 	parts := strings.Split(path, "/")
 	parentID := c.RootID()
+	prefixParts := make([]string, 0, len(parts))
 	for _, name := range parts {
 		if name == "" {
 			continue
 		}
+		prefixParts = append(prefixParts, name)
+		prefix := strings.Join(prefixParts, "/")
 		obj, err := c.findChild(parentID, name)
 		if err == nil {
 			if !obj.IsDir() {
@@ -316,9 +380,7 @@ func (c *Client) Mkdir(path string) error {
 			return fmt.Errorf("create folder %s failed: res_code=%d", name, resp.ResCode)
 		}
 		parentID = newID
-		c.cacheMu.Lock()
-		c.pathCache[path] = parentID
-		c.cacheMu.Unlock()
+		c.cachePath(prefix, parentID)
 	}
 	c.invalidateListCache()
 	return nil
@@ -347,7 +409,7 @@ func (c *Client) batchTask(opType string, items []batchTaskItem, targetFolderID 
 		form["targetFolderId"] = targetFolderID
 	}
 	if c.IsFamily() {
-		form["familyId"] = c.cfg.FamilyID
+		form["familyId"] = c.familyID()
 	}
 	var resp struct {
 		ResCode int    `json:"res_code"`
@@ -385,6 +447,11 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 			return nil
 		case 2: // 存在冲突
 			return errors.New("存在同名文件冲突")
+		case 3, 5, -1: // 失败/取消/异常，不再空等到超时
+			return fmt.Errorf("任务 %s 失败 (status=%d)", taskID, resp.TaskStatus)
+		}
+		if resp.ResCode != 0 {
+			return fmt.Errorf("查询任务 %s 失败: res_code=%d", taskID, resp.ResCode)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("task %s timed out", taskID)
@@ -485,12 +552,6 @@ func (c *Client) Copy(srcPath, dstDirPath string) error {
 	return nil
 }
 
-func jsonString(v interface{}) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-// Stat 获取存储容量
 // SpaceUsage 一个云空间的使用量
 type SpaceUsage struct {
 	Total int64 `json:"total"`
@@ -517,6 +578,12 @@ func (c *Client) CapacityAll() (personal, family SpaceUsage, err error) {
 		} `json:"familyCapacityInfo"`
 	}
 	_, err = c.get(APIURL+"/portal/getUserSizeInfo.action", nil, &resp)
+	if err == nil && resp.ResCode != 0 {
+		err = fmt.Errorf("查询容量失败: res_code=%d", resp.ResCode)
+	}
+	if err != nil {
+		return
+	}
 	personal = SpaceUsage{Total: resp.CloudCapacityInfo.TotalSize, Used: resp.CloudCapacityInfo.UsedSize, Free: resp.CloudCapacityInfo.FreeSize}
 	family = SpaceUsage{Total: resp.FamilyCapacityInfo.TotalSize, Used: resp.FamilyCapacityInfo.UsedSize, Free: resp.FamilyCapacityInfo.FreeSize}
 	return
@@ -536,6 +603,12 @@ func (c *Client) CapacityPersonal() (personal SpaceUsage, err error) {
 		} `json:"cloudCapacityInfo"`
 	}
 	_, err = c.get(APIURL+"/portal/getUserSizeInfo.action", nil, &resp)
+	if err == nil && resp.ResCode != 0 {
+		err = fmt.Errorf("查询容量失败: res_code=%d", resp.ResCode)
+	}
+	if err != nil {
+		return
+	}
 	personal = SpaceUsage{Total: resp.CloudCapacityInfo.TotalSize, Used: resp.CloudCapacityInfo.UsedSize, Free: resp.CloudCapacityInfo.FreeSize}
 	return
 }
@@ -546,9 +619,4 @@ func (c *Client) Capacity() (total, used int64, err error) {
 		return f.Total, f.Used, err
 	}
 	return p.Total, p.Used, err
-}
-
-// escapePath 转义路径中的特殊字符
-func escapePath(p string) string {
-	return url.PathEscape(p)
 }

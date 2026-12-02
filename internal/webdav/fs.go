@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
@@ -42,7 +43,7 @@ func (fs *FileSystem) SetBase(base string) {
 	invalidateWebDAVCache()
 }
 
-// invalidateWebDAVCache 清空路径与目录列表缓存（写操作后调用）
+// invalidateWebDAVCache 清空全部路径与目录列表缓存（根目录切换时调用）
 func invalidateWebDAVCache() {
 	pathCache.Range(func(k, _ interface{}) bool {
 		pathCache.Delete(k)
@@ -50,6 +51,29 @@ func invalidateWebDAVCache() {
 	})
 	dirListCache.Range(func(k, _ interface{}) bool {
 		dirListCache.Delete(k)
+		return true
+	})
+	dirListLocks.Range(func(k, _ interface{}) bool {
+		dirListLocks.Delete(k)
+		return true
+	})
+	atomic.StoreInt64(&pathCacheSize, 0)
+}
+
+// invalidateCache 只清理当前空间/根目录下的缓存，避免一次写操作把另一个空间的缓存也清掉。
+func (fs *FileSystem) invalidateCache() {
+	prefix := fs.spaceKey() + fs.Base() + "\x00"
+	pathCache.Range(func(k, _ interface{}) bool {
+		if strings.HasPrefix(k.(string), prefix) {
+			pathCache.Delete(k)
+			atomic.AddInt64(&pathCacheSize, -1)
+		}
+		return true
+	})
+	dirListCache.Range(func(k, _ interface{}) bool {
+		if strings.HasPrefix(k.(string), prefix) {
+			dirListCache.Delete(k)
+		}
 		return true
 	})
 }
@@ -105,11 +129,43 @@ func (fs *FileSystem) cacheKey(name string) string {
 // 会把文件当作目录返回，PROPFIND 里就把文件标成 <D:collection/>。
 var pathCache sync.Map
 
+// pathCache 条目数上限与 TTL，避免长期运行无界增长或远端改名后永久残留。
+const (
+	objectCacheTTL = 2 * time.Minute
+	pathCacheMax   = 4096
+)
+
+var pathCacheSize int64
+
 type cachedObject struct {
 	id         string
 	isDir      bool
 	size       int64
 	modifyTime string
+	at         time.Time
+}
+
+func storePathCache(key string, v cachedObject) {
+	v.at = time.Now()
+	if _, loaded := pathCache.LoadOrStore(key, v); !loaded {
+		if atomic.AddInt64(&pathCacheSize, 1) > pathCacheMax {
+			invalidateWebDAVCache()
+		}
+	} else {
+		pathCache.Store(key, v)
+	}
+}
+
+func loadPathCache(key string) (cachedObject, bool) {
+	v, ok := pathCache.Load(key)
+	if !ok {
+		return cachedObject{}, false
+	}
+	e := v.(cachedObject)
+	if time.Since(e.at) >= objectCacheTTL {
+		return cachedObject{}, false
+	}
+	return e, true
 }
 
 func cacheOf(obj cloud189.Object) cachedObject {
@@ -118,6 +174,7 @@ func cacheOf(obj cloud189.Object) cachedObject {
 		isDir:      obj.IsDir(),
 		size:       obj.GetSize(),
 		modifyTime: obj.GetModifyTime(),
+		at:         time.Now(),
 	}
 }
 
@@ -138,9 +195,21 @@ type dirListEntry struct {
 }
 
 var dirListCache sync.Map // key: base + "\x00" + parentID
+var dirListLocks sync.Map // key: 同上，用于 singleflight，避免并发 miss 同时打 API
 
 func (fs *FileSystem) cachedDirList(parentID string) ([]cloud189.Object, error) {
 	key := fs.spaceKey() + fs.Base() + "\x00" + parentID
+	if v, ok := dirListCache.Load(key); ok {
+		e, ok := v.(dirListEntry)
+		if ok && time.Since(e.at) < dirListTTL {
+			return e.objs, nil
+		}
+	}
+	lockI, _ := dirListLocks.LoadOrStore(key, &sync.Mutex{})
+	lock := lockI.(*sync.Mutex)
+	lock.Lock()
+	defer lock.Unlock()
+	// 双检：等待锁期间其他请求可能已经填充了缓存
 	if v, ok := dirListCache.Load(key); ok {
 		e, ok := v.(dirListEntry)
 		if ok && time.Since(e.at) < dirListTTL {
@@ -198,8 +267,8 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 	if name == "" || name == "." {
 		return fs.rootObject()
 	}
-	if v, ok := pathCache.Load(fs.cacheKey(name)); ok {
-		return v.(cachedObject).object(path.Base(name)), nil
+	if v, ok := loadPathCache(fs.cacheKey(name)); ok {
+		return v.object(path.Base(name)), nil
 	}
 	// 从缓存的根目录 ID 开始逐级解析；每级先查路径缓存，再查目录列表缓存，
 	// 只有缓存都不命中才退化到 GetByPath（整条路径逐级打 API）。
@@ -211,10 +280,10 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 	parts := strings.Split(name, "/")
 	var obj cloud189.Object
 	for i, seg := range parts {
-		if v, ok := pathCache.Load(fs.cacheKey(strings.Join(parts[:i+1], "/"))); ok {
-			parentID = v.(cachedObject).id
+		if v, ok := loadPathCache(fs.cacheKey(strings.Join(parts[:i+1], "/"))); ok {
+			parentID = v.id
 			if i == len(parts)-1 {
-				return v.(cachedObject).object(path.Base(name)), nil
+				return v.object(path.Base(name)), nil
 			}
 			continue
 		}
@@ -234,7 +303,7 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 		}
 		obj = found
 		parentID = found.GetID()
-		pathCache.Store(fs.cacheKey(strings.Join(parts[:i+1], "/")), cacheOf(found))
+		storePathCache(fs.cacheKey(strings.Join(parts[:i+1], "/")), cacheOf(found))
 	}
 	if obj != nil {
 		return obj, nil
@@ -253,12 +322,12 @@ func (fs *FileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) 
 	if err := fs.client.Mkdir(fs.abs(name)); err != nil {
 		return err
 	}
-	invalidateWebDAVCache()
+	fs.invalidateCache()
 	obj, err := fs.client.GetByPath(fs.abs(name))
 	if err != nil {
 		return err
 	}
-	pathCache.Store(fs.cacheKey(name), cacheOf(obj))
+	storePathCache(fs.cacheKey(name), cacheOf(obj))
 	return nil
 }
 
@@ -292,10 +361,21 @@ type file struct {
 	pfCancel context.CancelFunc
 	pfWG     sync.WaitGroup
 	pfGen    uint64 // 代次：Seek 后旧 goroutine 的结果自动作废
+	closed   bool   // Close 之后禁止再启动新的预取
+	// download 可注入，便于用内存数据测试预取/顺序读一致性；默认走云盘客户端
+	download func(fileID string, offset int64) (io.ReadCloser, error)
+}
+
+func (f *file) downloadFrom(fileID string, offset int64) (io.ReadCloser, error) {
+	if f.download != nil {
+		return f.download(fileID, offset)
+	}
+	return f.fs.client.DownloadFrom(fileID, offset)
 }
 
 func (f *file) Close() error {
 	f.mu.Lock()
+	f.closed = true
 	if f.pfCancel != nil {
 		f.pfCancel()
 		f.pfCancel = nil
@@ -332,6 +412,10 @@ func (f *file) serveFromCache(p []byte, off int64) int {
 // startPrefetch 后台预取从 off 开始的连续块
 func (f *file) startPrefetch(off int64) {
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
 	if f.pfCancel != nil {
 		f.pfCancel()
 	}
@@ -341,14 +425,14 @@ func (f *file) startPrefetch(off int64) {
 	gen := f.pfGen
 	fileID := f.obj.GetID()
 	size := f.size
-	client := f.fs.client
+	// Add 必须在锁内、Close 取得锁之前完成，否则 Close 的 Wait 可能早于 Add 返回
+	f.pfWG.Add(1)
 	f.mu.Unlock()
 
 	f.chunkMu.Lock()
 	f.chunks = nil
 	f.chunkMu.Unlock()
 
-	f.pfWG.Add(1)
 	go func() {
 		defer f.pfWG.Done()
 		// f.body 负责当前块；预取从下一块开始，避免两段同时读同一区域导致数据回退
@@ -364,7 +448,7 @@ func (f *file) startPrefetch(off int64) {
 			if start >= end {
 				return
 			}
-			body, err := client.DownloadFrom(fileID, start)
+			body, err := f.downloadFrom(fileID, start)
 			if err != nil {
 				return
 			}
@@ -373,9 +457,9 @@ func (f *file) startPrefetch(off int64) {
 			_ = body.Close()
 			if n > 0 {
 				f.chunkMu.Lock()
-				// 代次校验：Seek 后旧结果丢弃
+				// 代次校验：Seek/Close 后旧结果丢弃
 				f.mu.Lock()
-				alive := ctx.Err() == nil && f.pfGen == gen
+				alive := !f.closed && ctx.Err() == nil && f.pfGen == gen
 				f.mu.Unlock()
 				if alive {
 					f.chunks = append(f.chunks, prefetchChunkData{start: start, end: start + int64(n), data: buf[:n]})
@@ -401,13 +485,20 @@ func (f *file) startPrefetch(off int64) {
 
 func (f *file) Read(p []byte) (int, error) {
 	f.mu.Lock()
-	off := f.pos
-	size := f.size
+	off, size, closed := f.pos, f.size, f.closed
 	f.mu.Unlock()
+	if closed {
+		return 0, io.EOF
+	}
 
-	// 优先从预取窗口读
+	// 优先从预取窗口读。命中后必须关闭 body：
+	// body 仍停留在旧偏移，若继续用它读取，缓存窗口耗尽后会返回重复/错位的数据。
 	if n := f.serveFromCache(p, off); n > 0 {
 		f.mu.Lock()
+		if f.body != nil {
+			_ = f.body.Close()
+			f.body = nil
+		}
 		f.pos += int64(n)
 		f.mu.Unlock()
 		return n, nil
@@ -419,7 +510,7 @@ func (f *file) Read(p []byte) (int, error) {
 		if off >= size {
 			return 0, io.EOF
 		}
-		body, err := f.fs.client.DownloadFrom(f.obj.GetID(), off)
+		body, err := f.downloadFrom(f.obj.GetID(), off)
 		if err != nil {
 			return 0, err
 		}
@@ -544,13 +635,21 @@ func (w *writeFile) Close() error {
 	if _, err := w.fs.client.UploadFromPath(tmpName, path.Base(w.name), dirID, true); err != nil {
 		return err
 	}
-	invalidateWebDAVCache()
+	w.fs.invalidateCache()
 	return nil
 }
 
 func (w *writeFile) Read(p []byte) (int, error) { return 0, io.EOF }
 
-func (w *writeFile) Seek(offset int64, whence int) (int64, error) { return offset, nil }
+func (w *writeFile) Seek(offset int64, whence int) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	pos, err := w.tmp.Seek(offset, whence)
+	if pos > w.size {
+		w.size = pos
+	}
+	return pos, err
+}
 
 func (w *writeFile) Write(p []byte) (int, error) {
 	w.mu.Lock()
@@ -636,7 +735,7 @@ func (d *dirFile) Readdir(count int) ([]os.FileInfo, error) {
 			if d.name != "" && d.name != "." {
 				childName = path.Join(d.name, childName)
 			}
-			pathCache.Store(d.fs.cacheKey(childName), cacheOf(o))
+			storePathCache(d.fs.cacheKey(childName), cacheOf(o))
 		}
 	}
 	if count <= 0 {
@@ -665,7 +764,7 @@ func (fs *FileSystem) RemoveAll(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("cannot remove root")
 	}
-	invalidateWebDAVCache()
+	fs.invalidateCache()
 	return fs.client.Remove(fs.abs(name))
 }
 
@@ -678,7 +777,7 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 	if oldName == "" || newName == "" {
 		return errors.New("cannot rename root")
 	}
-	invalidateWebDAVCache()
+	fs.invalidateCache()
 	if path.Dir(oldName) == path.Dir(newName) {
 		return fs.client.Rename(fs.abs(oldName), path.Base(newName))
 	}

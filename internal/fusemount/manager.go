@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,8 +47,9 @@ func (m *Manager) FuseStatus() map[string]interface{} {
 	}
 	active := mp != "" && isMountPoint(mp)
 	st := map[string]interface{}{
-		"supported":   statErr == nil,
-		"mounted":     m.server != nil || active,
+		"supported": statErr == nil,
+		// 以内核 mountinfo 为准，外部卸载后不再误报“已挂载”
+		"mounted":     active,
 		"active":      active,
 		"mountpoint":  mp,
 		"allow_other": m.allowOther,
@@ -58,8 +61,10 @@ func (m *Manager) FuseStatus() map[string]interface{} {
 	return st
 }
 
-// FuseMount 挂载到指定目录（非阻塞，后台运行）
-func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
+// FuseMount 挂载到指定目录（非阻塞，后台运行）。
+// allowOther 保留是为了兼容管理端接口；为了让飞牛文件管理器以普通用户访问，
+// 实际始终强制开启 allow_other（见下方 MountOptions）。
+func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 	mp := filepath.Clean(strings.TrimSpace(mountPoint))
 	if mp == "" || mp == "/" || mp == "." {
 		return errors.New("请填写有效的挂载点目录")
@@ -68,10 +73,10 @@ func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 		return errors.New("系统未提供 /dev/fuse，无法使用 FUSE 挂载")
 	}
 
+	// 从检查到实际挂载全程持锁，避免并发两次挂载同时通过检查
 	m.mu.Lock()
-	already := m.server != nil
-	m.mu.Unlock()
-	if already {
+	defer m.mu.Unlock()
+	if m.server != nil {
 		return errors.New("已经挂载，请先卸载")
 	}
 
@@ -83,9 +88,7 @@ func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 		}
 		if isMountPoint(mp) {
 			err := fmt.Errorf("挂载点 %s 仍被占用，无法重新挂载", mp)
-			m.mu.Lock()
 			m.lastErr = err.Error()
-			m.mu.Unlock()
 			return err
 		}
 	}
@@ -124,19 +127,15 @@ func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 	}
 	server, err := fs.Mount(mp, root, opts)
 	if err != nil {
-		m.mu.Lock()
 		m.lastErr = err.Error()
-		m.mu.Unlock()
 		return fmt.Errorf("挂载失败: %w", err)
 	}
 
-	m.mu.Lock()
 	m.server = server
 	m.mountPoint = mp
 	m.since = time.Now()
 	m.allowOther = true
 	m.lastErr = ""
-	m.mu.Unlock()
 
 	go func(s *fuse.Server) {
 		s.Wait()
@@ -165,7 +164,8 @@ func (m *Manager) FuseUnmount() error {
 				return fmt.Errorf("卸载失败: %w", err)
 			}
 			m.mu.Lock()
-			m.mountPoint = mp
+			m.mountPoint = ""
+			m.since = time.Time{}
 			m.mu.Unlock()
 			return nil
 		}
@@ -181,6 +181,8 @@ func (m *Manager) FuseUnmount() error {
 	if m.server == server {
 		m.server = nil
 	}
+	m.mountPoint = ""
+	m.since = time.Time{}
 	m.mu.Unlock()
 	return nil
 }
@@ -188,11 +190,10 @@ func (m *Manager) FuseUnmount() error {
 // FuseApplyRoot 根目录变化后按原挂载点重新挂载
 func (m *Manager) FuseApplyRoot() error {
 	m.mu.Lock()
-	mounted := m.server != nil
 	mp := m.mountPoint
 	allow := m.allowOther
 	m.mu.Unlock()
-	if !mounted || mp == "" {
+	if mp == "" || !isMountPoint(mp) {
 		return nil
 	}
 	if err := m.FuseUnmount(); err != nil {
@@ -208,8 +209,9 @@ func (m *Manager) CleanStale() {
 	if mp == "" {
 		mp = m.initial
 	}
+	active := m.server != nil
 	m.mu.Unlock()
-	if mp == "" || m.server != nil {
+	if mp == "" || active {
 		return
 	}
 	if isMountPoint(mp) {
@@ -237,6 +239,18 @@ func Mount(c *cloud189.Client, mountPoint string, allowOther bool) error {
 	return nil
 }
 
+var octalEscapeRE = regexp.MustCompile(`\\([0-7]{3})`)
+
+func octalUnescape(s string) string {
+	return octalEscapeRE.ReplaceAllStringFunc(s, func(m string) string {
+		v, err := strconv.ParseUint(m[1:], 8, 8)
+		if err != nil {
+			return m
+		}
+		return string(rune(v))
+	})
+}
+
 // isMountPoint 判断目录是否已经是一个挂载点
 func isMountPoint(p string) bool {
 	data, err := os.ReadFile("/proc/self/mountinfo")
@@ -249,8 +263,8 @@ func isMountPoint(p string) bool {
 		if len(fields) < 5 {
 			continue
 		}
-		mp := strings.ReplaceAll(fields[4], `\040`, " ")
-		mp = strings.ReplaceAll(mp, `\011`, "\t")
+		// mountinfo 用八进制转义特殊字符（\040=空格、\011=Tab、\134=反斜杠等）
+		mp := octalUnescape(fields[4])
 		if strings.TrimRight(mp, "/") == p {
 			return true
 		}

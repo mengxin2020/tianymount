@@ -19,32 +19,13 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGING = ROOT / "packaging"
 
 ARCH_INFO = {
-    "amd64": {"platform": "x86", "machine": 62},
-    "arm64": {"platform": "arm", "machine": 183},
+    "amd64": {"platform": "x86", "machine": 62, "elf_class": 2},
+    "arm64": {"platform": "arm", "machine": 183, "elf_class": 2},
 }
 
-FPK_ORDER = [
-    "ICON.PNG",
-    "ICON_256.PNG",
-    "app.tgz",
-    "cmd",
-    "cmd/config_callback",
-    "cmd/config_init",
-    "cmd/install_callback",
-    "cmd/install_init",
-    "cmd/main",
-    "cmd/uninstall_callback",
-    "cmd/uninstall_init",
-    "cmd/upgrade_callback",
-    "cmd/upgrade_init",
-    "cmd/_common",
-    "config",
-    "config/privilege",
-    "config/resource",
-    "manifest",
-    "wizard",
-    "wizard/install",
-]
+# 归档条目按确定顺序生成；条目本身从 packaging/ 动态收集，
+# 新增脚本时不会被静默遗漏。
+FPK_DIRS = ("cmd", "config", "wizard")
 
 
 def tar_info(name: str, mode: int, size: int, is_dir: bool = False) -> tarfile.TarInfo:
@@ -68,18 +49,22 @@ def add_dir(tar: tarfile.TarFile, name: str) -> None:
     tar.addfile(tar_info(name, 0o755, 0, is_dir=True))
 
 
-def elf_machine(data: bytes) -> int:
+def elf_info(data: bytes) -> tuple[int, int]:
     if len(data) < 20 or data[:4] != b"\x7fELF":
         raise ValueError("binary is not an ELF file")
-    return struct.unpack("<H", data[18:20])[0]
+    return data[4], struct.unpack("<H", data[18:20])[0]
 
 
-def make_app_tgz(binary_path: Path, binary_name: str, expected_machine: int) -> bytes:
+def make_app_tgz(binary_path: Path, binary_name: str, expected_machine: int, expected_class: int) -> bytes:
     binary = binary_path.read_bytes()
-    actual = elf_machine(binary)
+    elf_class, actual = elf_info(binary)
     if actual != expected_machine:
         raise ValueError(
             "%s has ELF machine %d, expected %d" % (binary_path, actual, expected_machine)
+        )
+    if elf_class != expected_class:
+        raise ValueError(
+            "%s has ELF class %d, expected %d" % (binary_path, elf_class, expected_class)
         )
 
     ui_root = PACKAGING / "app" / "ui"
@@ -112,7 +97,7 @@ def build_fp_k(args: argparse.Namespace) -> Path:
     if not binary_path.is_file():
         raise FileNotFoundError(binary_path)
 
-    app_tgz = make_app_tgz(binary_path, binary_name, info["machine"])
+    app_tgz = make_app_tgz(binary_path, binary_name, info["machine"], info["elf_class"])
     app_md5 = hashlib.md5(app_tgz).hexdigest()
 
     manifest = read_packaging_file("manifest.tmpl").decode("utf-8")
@@ -136,15 +121,19 @@ def build_fp_k(args: argparse.Namespace) -> Path:
             if path.is_file():
                 files[path.relative_to(PACKAGING).as_posix()] = path.read_bytes()
 
+    # 固定目录项 + 排序后的全部文件，保证可复现且不遗漏新增文件
+    ordered = list(FPK_DIRS) + sorted(
+        name for name in files if name not in FPK_DIRS
+    )
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz", compresslevel=9) as tar:
-        for name in FPK_ORDER:
+        for name in ordered:
             if name in files:
-                mode = 0o755 if name == "cmd" or name.startswith("cmd/") else 0o644
-                if name in {"config", "wizard"} or name.startswith("config/") or name.startswith("wizard/"):
-                    mode = 0o755 if name in {"config", "wizard"} else 0o644
+                mode = 0o755 if name.startswith("cmd/") else 0o644
+                if name in FPK_DIRS:
+                    mode = 0o755
                 add_file(tar, name, files[name], mode)
-            elif name in {"cmd", "config", "wizard"}:
+            elif name in FPK_DIRS:
                 add_dir(tar, name)
 
     result = out.getvalue()
@@ -161,21 +150,22 @@ def build_fp_k(args: argparse.Namespace) -> Path:
     check_md5 = hashlib.md5(check_files["app.tgz"]).hexdigest()
     if check_md5 != app_md5:
         raise RuntimeError("manifest checksum does not match app.tgz")
-    if "version               = " + args.version not in check_manifest:
-        raise RuntimeError("manifest version mismatch")
-    if "platform              = " + platform not in check_manifest:
-        raise RuntimeError("manifest platform mismatch")
     manifest_values = {}
     for line in check_manifest.splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             manifest_values[key.strip()] = value.strip()
+    if manifest_values.get("version") != args.version:
+        raise RuntimeError("manifest version mismatch")
+    if manifest_values.get("platform") != platform:
+        raise RuntimeError("manifest platform mismatch")
     for key in ("maintainer", "maintainer_url"):
         if not manifest_values.get(key):
             raise RuntimeError("manifest %s is empty" % key)
     with tarfile.open(fileobj=io.BytesIO(check_files["app.tgz"]), mode="r:gz") as tar:
         check_bin = tar.extractfile(binary_name).read()
-    if elf_machine(check_bin) != info["machine"]:
+    check_class, check_machine = elf_info(check_bin)
+    if check_machine != info["machine"] or check_class != info["elf_class"]:
         raise RuntimeError("packaged binary has the wrong architecture")
 
     print(
@@ -205,7 +195,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     try:
         build_fp_k(parse_args())
-    except (FileNotFoundError, ValueError, RuntimeError, tarfile.TarError) as exc:
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, OSError, tarfile.TarError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
     return 0

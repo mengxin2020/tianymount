@@ -28,7 +28,9 @@ while [ $# -gt 0 ]; do
             esac
             shift 2
             ;;
-        --version) VERSION="$2"; shift 2 ;;
+        --version)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then echo "--version requires a value" >&2; usage >&2; exit 1; fi
+            VERSION="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac

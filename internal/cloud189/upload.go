@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -40,53 +41,72 @@ func casSliceSize(size int64) int64 {
 	return def
 }
 
-// casSliceMD5 计算云端判重用的最终分片摘要：逐片 MD5 大写后用换行拼接再取 MD5；
-// 只有一片时直接等于整文件 MD5（对齐 OpenList 的 SliceMD5FromPieces）。
-func casSliceMD5(localPath string, size int64, fileMD5 string) (string, error) {
-	sliceSize := casSliceSize(size)
-	count := 1
-	if size > sliceSize {
-		count = int((size + sliceSize - 1) / sliceSize)
-	}
-	if count <= 1 {
-		return strings.ToUpper(fileMD5), nil
-	}
+func md5Upper(sum [md5.Size]byte) string { return strings.ToUpper(hex.EncodeToString(sum[:])) }
+
+// fileDigests 一次读取同时计算整文件 MD5 与 CAS 分片摘要。
+// 云端判重规则：逐片 MD5 大写后用换行拼接再取 MD5；只有一片时等于整文件 MD5
+// （对齐 OpenList 的 SliceMD5FromPieces）。
+func fileDigests(localPath string, size int64) (fileMD5, sliceMD5 string, err error) {
 	f, err := os.Open(localPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer f.Close()
+	sliceSize := casSliceSize(size)
+	count := int64(1)
+	if size > sliceSize {
+		count = (size + sliceSize - 1) / sliceSize
+	}
+	whole := md5.New()
+	r := io.TeeReader(f, whole)
+	if count <= 1 {
+		if _, err := io.CopyN(whole, f, size); err != nil {
+			return "", "", fmt.Errorf("读取文件失败: %w", err)
+		}
+		v := md5Upper(md5SumFromHash(whole))
+		return v, v, nil
+	}
 	pieces := make([]string, 0, count)
-	buf := make([]byte, sliceSize)
-	for {
-		n, e := io.ReadFull(f, buf)
-		if n > 0 {
-			sum := md5.Sum(buf[:n])
-			pieces = append(pieces, strings.ToUpper(hex.EncodeToString(sum[:])))
+	remaining := size
+	for remaining > 0 {
+		want := sliceSize
+		if remaining < want {
+			want = remaining
 		}
-		if e == io.EOF || e == io.ErrUnexpectedEOF {
-			break
+		part := md5.New()
+		if _, err := io.CopyN(part, r, want); err != nil {
+			return "", "", fmt.Errorf("读取文件失败: %w", err)
 		}
-		if e != nil {
-			return "", e
-		}
+		pieces = append(pieces, md5Upper(md5SumFromHash(part)))
+		remaining -= want
 	}
-	if len(pieces) == 0 {
-		return strings.ToUpper(fileMD5), nil
+	// 检测上传过程中文件是否被追加，避免摘要与实际内容不一致
+	var extra [1]byte
+	if n, e := f.Read(extra[:]); n > 0 || (e != nil && e != io.EOF) {
+		return "", "", errors.New("文件在上传过程中发生变化，请重试")
 	}
+	v := md5Upper(md5SumFromHash(whole))
 	sum := md5.Sum([]byte(strings.Join(pieces, "\n")))
-	return strings.ToUpper(hex.EncodeToString(sum[:])), nil
+	return v, md5Upper(sum), nil
+}
+
+func md5SumFromHash(h hash.Hash) [md5.Size]byte {
+	var out [md5.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// casSliceMD5 兼容已有调用与测试：单独计算分片摘要。
+func casSliceMD5(localPath string, size int64, _ string) (string, error) {
+	_, slice, err := fileDigests(localPath, size)
+	return slice, err
 }
 
 // tryCASRapidUpload 按 OpenList 189pc 的 CAS 流程尝试秒传：
 // initMultiUpload → checkTransSecond → commitMultiUploadFile。
 // 失败时返回 error，由调用方回退到旧的 createUploadFile 上传流程。
-func (c *Client) tryCASRapidUpload(localPath, name, dstDirID string, size int64, fileMD5 string, overwrite bool) (*UploadResult, error) {
+func (c *Client) tryCASRapidUpload(name, dstDirID string, size int64, fileMD5, sliceMD5 string, overwrite bool) (*UploadResult, error) {
 	fileMD5 = strings.ToUpper(fileMD5)
-	sliceMD5, err := casSliceMD5(localPath, size, fileMD5)
-	if err != nil {
-		return nil, err
-	}
 	base := "https://upload.cloud.189.cn/person"
 	if c.IsFamily() {
 		base = "https://upload.cloud.189.cn/family"
@@ -101,6 +121,7 @@ func (c *Client) tryCASRapidUpload(localPath, name, dstDirID string, size int64,
 			UploadFileID string `json:"uploadFileId"`
 		} `json:"data"`
 	}
+	var err error
 	initParams := Params{
 		"parentFolderId": dstDirID,
 		"fileName":       name,
@@ -109,7 +130,7 @@ func (c *Client) tryCASRapidUpload(localPath, name, dstDirID string, size int64,
 		"lazyCheck":      "1",
 	}
 	if c.IsFamily() {
-		initParams["familyId"] = c.cfg.FamilyID
+		initParams["familyId"] = c.familyID()
 	}
 	_, err = c.getEncrypted(base+"/initMultiUpload", initParams, &init)
 	if err != nil {
@@ -130,7 +151,7 @@ func (c *Client) tryCASRapidUpload(localPath, name, dstDirID string, size int64,
 		"uploadFileId": init.Data.UploadFileID,
 	}
 	if c.IsFamily() {
-		checkParams["familyId"] = c.cfg.FamilyID
+		checkParams["familyId"] = c.familyID()
 	}
 	_, err = c.getEncrypted(base+"/checkTransSecond", checkParams, &check)
 	if err != nil {
@@ -156,7 +177,7 @@ func (c *Client) tryCASRapidUpload(localPath, name, dstDirID string, size int64,
 		"opertype":     opType,
 	}
 	if c.IsFamily() {
-		commitParams["familyId"] = c.cfg.FamilyID
+		commitParams["familyId"] = c.familyID()
 	}
 	_, err = c.getEncrypted(base+"/commitMultiUploadFile", commitParams, &commit)
 	if err != nil {
@@ -188,14 +209,15 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 		name = filepath.Base(localPath)
 	}
 	size := st.Size()
-	fileMD5, err := md5File(localPath)
+	// 一次读取同时算出整文件与分片摘要，避免大文件重复 I/O
+	fileMD5, sliceMD5, err := fileDigests(localPath, size)
 	if err != nil {
 		return nil, err
 	}
 
 	// 按 OpenList 的方式优先尝试 CAS 秒传（整文件 MD5 + 分片 MD5 判重）；
 	// 失败不影响原有上传流程。
-	if res, e := c.tryCASRapidUpload(localPath, name, dstDirID, size, fileMD5, overwrite); e == nil {
+	if res, e := c.tryCASRapidUpload(name, dstDirID, size, fileMD5, sliceMD5, overwrite); e == nil {
 		fmt.Fprintf(os.Stderr, "[upload] CAS 秒传成功: %s (%d 字节)\n", name, size)
 		c.invalidateListCache()
 		return res, nil
@@ -221,7 +243,7 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 		// 家庭云创建上传任务走专用接口，参数在 query 中，并用 family session 签名。
 		// 天翼家庭云网关偶发 504，重试几次。
 		createParams := Params{
-			"familyId":     c.cfg.FamilyID,
+			"familyId":     c.familyID(),
 			"parentId":     dstDirID,
 			"fileMd5":      fileMD5,
 			"fileName":     name,
@@ -281,7 +303,7 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 				"resumePolicy": "1",
 			}
 			if c.IsFamily() {
-				statusParams["familyId"] = c.cfg.FamilyID
+				statusParams["familyId"] = c.familyID()
 			}
 			_, err := c.get(statusURL, statusParams, &status)
 			if err != nil {
@@ -316,16 +338,12 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 }
 
 func md5File(path string) (string, error) {
-	f, err := os.Open(path)
+	st, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	h := md5.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
+	v, _, err := fileDigests(path, st.Size())
+	return v, err
 }
 
 // putFileData 把整个文件 PUT 到上传地址（服务端支持断点续传）
@@ -355,7 +373,7 @@ func (c *Client) putFileData(rawURL, localPath string, size int64, uploadFileID 
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("ResumePolicy", "1")
 	if c.IsFamily() {
-		req.Header.Set("FamilyId", c.cfg.FamilyID)
+		req.Header.Set("FamilyId", c.familyID())
 		req.Header.Set("UploadFileId", fmt.Sprint(uploadFileID))
 	} else {
 		req.Header.Set("Edrive-UploadFileId", fmt.Sprint(uploadFileID))
@@ -382,11 +400,11 @@ func (c *Client) commitUpload(commitURL string, uploadFileID int64, opType strin
 	if c.IsFamily() {
 		// 家庭云用专用请求头提交，表单无效（否则文件会落到个人云）
 		var err error
-		body, err = c.request(commitURL, http.MethodPost, Params{"familyId": c.cfg.FamilyID}, nil,
+		body, err = c.request(commitURL, http.MethodPost, Params{"familyId": c.familyID()}, nil,
 			func(r *resty.Request) {
 				r.SetHeader("ResumePolicy", "1")
 				r.SetHeader("UploadFileId", fmt.Sprint(uploadFileID))
-				r.SetHeader("FamilyId", c.cfg.FamilyID)
+				r.SetHeader("FamilyId", c.familyID())
 			})
 		if err != nil {
 			return nil, fmt.Errorf("提交上传失败: %w", err)

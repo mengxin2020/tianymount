@@ -239,10 +239,13 @@ func (i *renamedInfo) Name() string { return i.name }
 
 type virtualDirInfo struct{ name string }
 
+// 虚拟目录的 mtime 必须稳定，否则每次 PROPFIND 都让客户端缓存失效
+var virtualDirModTime = time.Now()
+
 func (v virtualDirInfo) Name() string       { return v.name }
 func (v virtualDirInfo) Size() int64        { return 0 }
 func (v virtualDirInfo) Mode() os.FileMode  { return os.ModeDir | 0555 }
-func (v virtualDirInfo) ModTime() time.Time { return time.Now() }
+func (v virtualDirInfo) ModTime() time.Time { return virtualDirModTime }
 func (v virtualDirInfo) IsDir() bool        { return true }
 func (v virtualDirInfo) Sys() interface{}   { return nil }
 

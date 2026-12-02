@@ -232,7 +232,7 @@ func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			respondOK(w, map[string]interface{}{
 				"space": space, "family_id": familyID,
-				"families": []interface{}{}, "family_error": err.Error(),
+				"families": []interface{}{}, "family_error": "获取家庭列表失败",
 			})
 			return
 		}

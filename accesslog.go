@@ -56,7 +56,7 @@ var adminOpNames = map[string]string{
 // 高频轮询 / 纯查询类 GET 不单独记一行，避免日志被刷屏；出错时仍会记录
 var skipAdminQueries = map[string]bool{
 	"/_admin/api/auth":   true,
-	"/_admin/api/status": true, // 3 秒轮询，纯健康检查
+	"/_admin/api/status": true, // 10 秒轮询，纯健康检查
 	"/_admin/api/logs":   true, // 日志页刷新
 	"/_admin/api/qr.png": true, // 扫码时高频轮询
 }

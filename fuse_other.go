@@ -26,7 +26,7 @@ func (unsupportedFuse) FuseMount(string, bool) error {
 	return errors.New("当前平台不支持 FUSE")
 }
 func (unsupportedFuse) FuseUnmount() error   { return errors.New("当前平台不支持 FUSE") }
-func (unsupportedFuse) FuseApplyRoot() error { return nil }
+func (unsupportedFuse) FuseApplyRoot() error { return errors.New("当前平台不支持 FUSE") }
 func (unsupportedFuse) FuseStatusFor(string) map[string]interface{} {
 	return map[string]interface{}{"supported": false, "mounted": false, "error": "当前平台不支持 FUSE"}
 }

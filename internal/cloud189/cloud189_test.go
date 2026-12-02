@@ -3,29 +3,16 @@ package cloud189
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
-
-func TestPartSize(t *testing.T) {
-	cases := []struct{ size, want int64 }{
-		{0, 1 << 20},
-		{10 << 20, 1 << 20},
-		{30 << 20, 1 << 20},
-		{30<<20 + 1, 2 << 20},
-		{100 << 20, 2 << 20},
-		{200 << 20, 5 << 20},
-		{1 << 30, 10 << 20},
-	}
-	for _, c := range cases {
-		if got := partSize(c.size); got != c.want {
-			t.Errorf("partSize(%d) = %d, want %d", c.size, got, c.want)
-		}
-	}
-}
 
 func TestMD5File(t *testing.T) {
 	dir := t.TempDir()
@@ -121,7 +108,7 @@ func TestLoadConfigStripsPlainPassword(t *testing.T) {
 
 func TestListCacheHit(t *testing.T) {
 	obj := &Folder{ID: "cached", Name: "cached"}
-	c := &Client{listCache: map[string]listCacheEntry{
+	c := &Client{mu: &sync.RWMutex{}, cfg: &Config{}, listCache: map[string]listCacheEntry{
 		"parent": {objects: []Object{obj}, at: time.Now()},
 	}}
 	got, err := c.List("parent")
@@ -135,17 +122,20 @@ func TestListCacheHit(t *testing.T) {
 
 func TestInvalidateListCache(t *testing.T) {
 	c := &Client{
-		listCache: map[string]listCacheEntry{"parent": {objects: []Object{}, at: time.Now()}},
-		pathCache: map[string]string{"a/b": "id"},
+		mu:            &sync.RWMutex{},
+		cfg:           &Config{},
+		listCache:     map[string]listCacheEntry{"parent": {objects: []Object{}, at: time.Now()}},
+		pathCache:     map[string]pathCacheEntry{"a/b": {id: "id", at: time.Now()}},
+		downloadCache: map[string]downloadLink{"f": {url: "u", at: time.Now()}},
 	}
 	c.invalidateListCache()
-	if len(c.listCache) != 0 || len(c.pathCache) != 0 {
+	if len(c.listCache) != 0 || len(c.pathCache) != 0 || len(c.downloadCache) != 0 {
 		t.Fatal("caches were not invalidated")
 	}
 }
 
 func TestForSpaceFamily(t *testing.T) {
-	c := &Client{cfg: &Config{}, pathCache: map[string]string{}, downloadCache: map[string]downloadLink{}, listCache: map[string]listCacheEntry{}}
+	c := &Client{mu: &sync.RWMutex{}, cfg: &Config{}, pathCache: map[string]pathCacheEntry{}, downloadCache: map[string]downloadLink{}, listCache: map[string]listCacheEntry{}}
 	family := c.ForSpace("family", "123")
 	if !family.IsFamily() {
 		t.Fatal("derived client is not in family mode")
@@ -194,9 +184,10 @@ func TestCASSliceMD5SingleSlice(t *testing.T) {
 
 func TestApplyTokenKeepsDerivedClientInSync(t *testing.T) {
 	base := &Client{
+		mu:            &sync.RWMutex{},
 		cfg:           &Config{},
 		token:         &TokenInfo{AccessToken: "old"},
-		pathCache:     map[string]string{},
+		pathCache:     map[string]pathCacheEntry{},
 		downloadCache: map[string]downloadLink{},
 		listCache:     map[string]listCacheEntry{},
 	}
@@ -204,5 +195,136 @@ func TestApplyTokenKeepsDerivedClientInSync(t *testing.T) {
 	base.applyToken(TokenInfo{AccessToken: "new", SessionKey: "sk"})
 	if derived.getTokenInfo().AccessToken != "new" || derived.getTokenInfo().SessionKey != "sk" {
 		t.Fatalf("derived token not refreshed: %+v", derived.getTokenInfo())
+	}
+}
+
+func TestNewWithCorruptConfigReturnsError(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(p, []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TIANYI_CONFIG", p)
+	c, err := New(nil)
+	if err == nil || c != nil {
+		t.Fatalf("New(nil) with corrupt config = (%v, %v), want error", c, err)
+	}
+}
+
+func TestGetEncryptedShortSessionSecret(t *testing.T) {
+	c := &Client{mu: &sync.RWMutex{}, cfg: &Config{}, token: &TokenInfo{SessionSecret: "short"}}
+	if _, err := c.getEncrypted("https://example.com", nil, nil); err == nil || !strings.Contains(err.Error(), "长度不足") {
+		t.Fatalf("short session secret error = %v", err)
+	}
+}
+
+func TestTokenSnapshotConcurrentWithApplyToken(t *testing.T) {
+	c := &Client{mu: &sync.RWMutex{}, cfg: &Config{}, token: &TokenInfo{}}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				c.applyToken(TokenInfo{AccessToken: "at", SessionKey: "sk", SessionSecret: strings.Repeat("s", 16)})
+				_ = c.tokenSnapshot()
+				_ = c.Config()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestPathCacheTTLAndCapacity(t *testing.T) {
+	c := &Client{pathCache: map[string]pathCacheEntry{}}
+	c.cachePath("a/b", "id")
+	if got, ok := c.cachedPath("a/b"); !ok || got != "id" {
+		t.Fatalf("cachedPath = %q, %v", got, ok)
+	}
+	c.pathCache["a/b"] = pathCacheEntry{id: "stale", at: time.Now().Add(-pathCacheTTL - time.Second)}
+	if _, ok := c.cachedPath("a/b"); ok {
+		t.Fatal("expired path cache entry still hit")
+	}
+	c.pathCache = map[string]pathCacheEntry{}
+	for i := 0; i < pathCacheMax+10; i++ {
+		c.cachePath(filepath.Join("p", string(rune('a'+i%26)), string(rune('a'+i/26))), "id")
+	}
+	if len(c.pathCache) > pathCacheMax {
+		t.Fatalf("pathCache size = %d, want <= %d", len(c.pathCache), pathCacheMax)
+	}
+}
+
+func TestFileDigestsSinglePass(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "multi.bin")
+	// 12MB 跨过 10MB 分片边界，覆盖多片摘要计算
+	data := []byte(strings.Repeat("0123456789abcdef", 12*1024*1024/16))
+	if err := os.WriteFile(p, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileMD5, sliceMD5, err := fileDigests(p, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := md5.Sum(data)
+	if want := strings.ToUpper(hex.EncodeToString(sum[:])); fileMD5 != want {
+		t.Fatalf("fileMD5 = %s, want %s", fileMD5, want)
+	}
+	slice := casSliceSize(int64(len(data)))
+	partHash := md5.Sum(data[:slice])
+	part2Hash := md5.Sum(data[slice:])
+	joined := strings.ToUpper(hex.EncodeToString(partHash[:])) + "\n" + strings.ToUpper(hex.EncodeToString(part2Hash[:]))
+	final := md5.Sum([]byte(joined))
+	if want := strings.ToUpper(hex.EncodeToString(final[:])); sliceMD5 != want {
+		t.Fatalf("sliceMD5 = %s, want %s", sliceMD5, want)
+	}
+}
+
+func TestSafeDownloadRedirectRejectsPrivateAddress(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://cdn.189.cn/file", false},
+		{"http://127.0.0.1:8080/x", true},
+		{"http://192.168.1.1/x", true},
+		{"http://10.0.0.1/x", true},
+	}
+	for _, c := range cases {
+		u, err := url.Parse(c.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := safeDownloadRedirect(&http.Request{URL: u}, nil) != nil
+		if got != c.want {
+			t.Errorf("safeDownloadRedirect(%s) rejected=%v, want %v", c.raw, got, c.want)
+		}
+	}
+}
+
+func TestRequestSessionRefreshIsBounded(t *testing.T) {
+	oldAPI := APIURL
+	defer func() { APIURL = oldAPI }()
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/getSessionForPC.action") || strings.HasSuffix(r.URL.Path, "/refreshToken.do") {
+			_, _ = w.Write([]byte(`{"res_code":"UserInvalidOpenToken"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"userSessionBO is null"}`))
+	}))
+	defer srv.Close()
+	APIURL = srv.URL
+
+	c, err := New(&Config{AccessToken: "at", RefreshToken: "rt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.requestWithRetry(srv.URL+"/listFiles.action", http.MethodGet, nil, nil, nil, 0); err == nil {
+		t.Fatal("request should fail after bounded retries")
+	}
+	if calls > 20 {
+		t.Fatalf("too many refresh attempts: %d", calls)
 	}
 }

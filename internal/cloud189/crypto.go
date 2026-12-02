@@ -31,8 +31,10 @@ func clientSuffix() map[string]string {
 	}
 }
 
+var requestPathRE = regexp.MustCompile(`://[^/]+((/[^/\s?#]+)*)`)
+
 func signatureOfHmac(sessionSecret, sessionKey, operate, fullURL, dateGMT, param string) string {
-	m := regexp.MustCompile(`://[^/]+((/[^/\s?#]+)*)`).FindStringSubmatch(fullURL)
+	m := requestPathRE.FindStringSubmatch(fullURL)
 	urlpath := ""
 	if len(m) > 1 {
 		urlpath = m[1]
@@ -55,7 +57,11 @@ func rsaEncrypt(publicKey, origData string) string {
 	if err != nil {
 		return ""
 	}
-	data, err := rsa.EncryptPKCS1v15(rand.Reader, pub.(*rsa.PublicKey), []byte(origData))
+	rsaPub, ok := pub.(*rsa.PublicKey)
+	if !ok {
+		return ""
+	}
+	data, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, []byte(origData))
 	if err != nil {
 		return ""
 	}

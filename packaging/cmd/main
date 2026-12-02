@@ -20,13 +20,15 @@ case "${1:-}" in
         ARGS=(webdav -addr ":${ADMIN_PORT}" -dav-addr ":${DAV_PORT}")
         LOG_ARGS=("webdav" "-addr" ":${ADMIN_PORT}" "-dav-addr" ":${DAV_PORT}")
         if [ -n "${WEBDAV_USER:-}" ]; then
-            ARGS+=(-user "${WEBDAV_USER}" -pass "${WEBDAV_PASS:-}")
-            LOG_ARGS+=(-user "${WEBDAV_USER}" -pass '******')
+            ARGS+=(-user "${WEBDAV_USER}")
+            LOG_ARGS+=(-user "${WEBDAV_USER}")
         fi
         echo "$(date '+%F %T') Starting: ${TY_BIN} ${LOG_ARGS[*]}" >> "${TY_LOG}"
         TIANYI_CONFIG="${TRIM_PKGVAR:-/tmp}/tianyi-mount.json" \
         TIANYI_TMPDIR="${TRIM_PKGTMP:-/tmp}" \
         TIANYI_LOG="${TY_LOG}" \
+        TIANYI_USER="${WEBDAV_USER:-}" \
+        TIANYI_PASS="${WEBDAV_PASS:-}" \
         TIANYI_ADMIN_PASS="${ADMIN_PASS:-}" \
         nohup "${TY_BIN}" "${ARGS[@]}" >> "${TY_LOG}" 2>&1 &
         printf "%s" "$!" > "${TY_PID}"

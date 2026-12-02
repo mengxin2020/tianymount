@@ -49,15 +49,9 @@ func (a *Admin) apiList(w http.ResponseWriter, r *http.Request) {
 	}
 	objs, err := cl.ListByPath(p)
 	if err != nil && p != "" && (root == "" || p == root) {
-		// 路径在当前云空间不存在（例如刚从个人云切到家庭云，nas 不适用）：
-		// 自动回退到当前空间根目录，避免文件页残留旧路径时报 not found。
-		_, readOnly := cl.FileSettings()
-		_ = cl.SetPathSettings("", readOnly)
-		if a.onRootChange != nil {
-			a.onRootChange("", readOnly)
-		}
-		p = ""
-		objs, err = cl.ListByPath("")
+		// GET 请求不能有副作用：只告知前端根目录已失效，由前端显式切换到空间根目录。
+		respondOK(w, map[string]interface{}{"path": "", "items": []listItem{}, "root_invalid": true})
+		return
 	}
 	if err != nil {
 		respondErr(w, http.StatusBadGateway, err)

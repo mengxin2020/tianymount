@@ -20,7 +20,6 @@ const (
 
 	WebURL    = "https://cloud.189.cn"
 	AuthURL   = "https://open.e.189.cn"
-	APIURL    = "https://api.cloud.189.cn"
 	UploadURL = "https://upload.cloud.189.cn"
 
 	ReturnURL = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html"
@@ -30,6 +29,9 @@ const (
 	RootFolderID = "-11"
 	UserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+// APIURL 为变量而非常量，便于测试用本地 httptest 服务替换。
+var APIURL = "https://api.cloud.189.cn"
 
 // Config 持久化到 disk 的配置
 type Config struct {
@@ -354,41 +356,6 @@ func ParseModifyTime(s string) time.Time {
 	return time.Now()
 }
 
-type FileListAO struct {
-	Count      int64    `json:"count"`
-	FileList   []File   `json:"fileList"`
-	FolderList []Folder `json:"folderList"`
-}
-
-type FileListResp struct {
-	ResCode    int        `json:"res_code"`
-	ResMessage string     `json:"res_message"`
-	FileListAO FileListAO `json:"fileListAO"`
-}
-
-type BatchTaskResp struct {
-	ResCode int    `json:"res_code"`
-	TaskID  string `json:"taskId"`
-}
-
-type CreateFolderResp struct {
-	ResCode int    `json:"res_code"`
-	Folder  Folder `json:"folder"`
-}
-
-type InitMultiUploadResp struct {
-	ResCode int `json:"res_code"`
-	Data    struct {
-		UploadFileID int64  `json:"uploadFileId"`
-		UploadURL    string `json:"uploadUrl"`
-	} `json:"data"`
-}
-
-type CommitUploadResp struct {
-	ResCode int  `json:"res_code"`
-	File    File `json:"file"`
-}
-
 type RefreshTokenResp struct {
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
@@ -397,38 +364,13 @@ type RefreshTokenResp struct {
 	Msg          string `json:"msg"`
 }
 
-// partSize 天翼云分片大小由文件大小唯一决定
-func partSize(size int64) int64 {
-	const kiB = 1024
-	const miB = 1024 * kiB
-	switch {
-	case size <= 30*miB:
-		return miB
-	case size <= 100*miB:
-		return 2 * miB
-	case size <= 200*miB:
-		return 5 * miB
-	case size <= 1*1024*miB:
-		return 10 * miB
-	case size <= 2*1024*miB:
-		return 20 * miB
-	case size <= 4*1024*miB:
-		return 40 * miB
-	default:
-		return 100 * miB
-	}
-}
-
 // fileIDFromPath 把 WebDAV/FUSE 的相对路径解析为 fileId（根目录返回 -11）
 func (c *Client) resolvePath(path string) (string, error) {
 	path = strings.Trim(path, "/")
 	if path == "" {
 		return c.RootID(), nil
 	}
-	c.cacheMu.RLock()
-	cachedID, ok := c.pathCache[path]
-	c.cacheMu.RUnlock()
-	if ok {
+	if cachedID, ok := c.cachedPath(path); ok {
 		return cachedID, nil
 	}
 
@@ -438,10 +380,7 @@ func (c *Client) resolvePath(path string) (string, error) {
 	for _, name := range parts {
 		prefixParts = append(prefixParts, name)
 		prefix := strings.Join(prefixParts, "/")
-		c.cacheMu.RLock()
-		cached, hit := c.pathCache[prefix]
-		c.cacheMu.RUnlock()
-		if hit {
+		if cached, hit := c.cachedPath(prefix); hit {
 			parentID = cached
 			continue
 		}
@@ -450,9 +389,7 @@ func (c *Client) resolvePath(path string) (string, error) {
 			return "", err
 		}
 		parentID = obj.GetID()
-		c.cacheMu.Lock()
-		c.pathCache[prefix] = parentID
-		c.cacheMu.Unlock()
+		c.cachePath(prefix, parentID)
 	}
 	return parentID, nil
 }
@@ -468,17 +405,4 @@ func (c *Client) findChild(parentID, name string) (Object, error) {
 		}
 	}
 	return nil, fmt.Errorf("not found: %s", name)
-}
-
-func toInt(v interface{}) int {
-	switch x := v.(type) {
-	case float64:
-		return int(x)
-	case int:
-		return x
-	case string:
-		n, _ := strconv.Atoi(x)
-		return n
-	}
-	return 0
 }

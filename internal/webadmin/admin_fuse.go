@@ -86,6 +86,10 @@ func (a *Admin) apiFuseMount(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, errors.New("请填写挂载点目录"))
 		return
 	}
+	if !filepath.IsAbs(req.MountPoint) {
+		respondErr(w, http.StatusBadRequest, errors.New("挂载点必须是绝对路径"))
+		return
+	}
 	clean := filepath.Clean(req.MountPoint)
 	if req.Space == "family" {
 		if err := a.fuse.FuseMountFor("family", clean, req.AllowOther); err != nil {

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
 	"github.com/tianyi-mount/tianyi-mount/internal/fusemount"
@@ -34,12 +35,18 @@ type multiFuse struct {
 	personal *fusemount.Manager
 	family   *fusemount.Manager
 	client   *cloud189.Client
+	familyMu sync.Mutex
 }
 
 func (m *multiFuse) mgr(space string) *fusemount.Manager {
 	if space == "family" {
+		m.familyMu.Lock()
+		defer m.familyMu.Unlock()
 		if m.family == nil {
-			mp, _, _ := m.client.FuseSettings()
+			mp, _ := m.client.FamilyFuseSettings()
+			if mp == "" {
+				mp = "/vol1/1000/家庭云"
+			}
 			famCLI := m.client.ForSpace("family", m.familyID())
 			m.family = fusemount.NewManager(famCLI, mp)
 		}

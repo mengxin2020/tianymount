@@ -6,8 +6,9 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="${TRIM_PKGETC:-/tmp}/webdav.conf"
 mkdir -p "$(dirname "${CONF}")" 2>/dev/null || true
 {
-    echo "WEBDAV_USER='${wizard_webdav_user:-}'"
-    echo "WEBDAV_PASS='${wizard_webdav_pass:-}'"
+    # %q 对单引号、反斜杠、换行等做 shell 安全转义，避免配置值被 source 时执行
+    printf "WEBDAV_USER=%q\n" "${wizard_webdav_user:-}"
+    printf "WEBDAV_PASS=%q\n" "${wizard_webdav_pass:-}"
 } > "${CONF}"
 chmod 600 "${CONF}" 2>/dev/null || true
 exit 0

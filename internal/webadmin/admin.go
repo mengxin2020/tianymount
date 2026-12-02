@@ -2,12 +2,15 @@ package webadmin
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -52,10 +55,12 @@ type Admin struct {
 	qrContent string
 	qrAt      time.Time
 	errMsg    string
-}
 
-// clientFor 按请求的 space 参数返回对应云空间的客户端。
-// 未指定或 personal 用主客户端派生的个人云上下文；family 用家庭云上下文。
+	// 管理端会话：签名密钥与密码解耦，并保留服务端会话表以支持主动吊销
+	authSecret [32]byte
+	authMu     sync.Mutex
+	sessions   map[string]int64 // token -> 过期时间（Unix 秒）
+}
 
 // clientFor 按请求的 space 参数返回对应云空间的客户端。
 // 未指定或 personal 用主客户端派生的个人云上下文；family 用家庭云上下文。
@@ -117,7 +122,12 @@ func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
 }
 
 func New(c *cloud189.Client, version string) *Admin {
-	a := &Admin{client: c, version: version, started: time.Now(), status: "idle"}
+	a := &Admin{client: c, version: version, started: time.Now(), status: "idle", sessions: make(map[string]int64)}
+	if _, err := rand.Read(a.authSecret[:]); err != nil {
+		// 极少数环境下系统随机数不可用；退化为时间+进程号，仍避免把密码本身用作密钥
+		binary.LittleEndian.PutUint64(a.authSecret[:8], uint64(time.Now().UnixNano()))
+		binary.LittleEndian.PutUint64(a.authSecret[8:16], uint64(os.Getpid()))
+	}
 	if c.IsLoggedIn() {
 		a.status = "success"
 	}
@@ -152,89 +162,96 @@ func (a *Admin) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/_admin", a.handleIndex)
 	mux.HandleFunc("/_admin/", a.handleIndex)
-	mux.HandleFunc("/_admin/api/auth", a.csrfOnly(a.apiAuth))
-	mux.HandleFunc("/_admin/api/admin-logout", a.guard(a.apiAdminLogout))
+	mux.HandleFunc("/_admin/api/auth", a.csrfOnly(postOnly(a.apiAuth)))
+	mux.HandleFunc("/_admin/api/admin-logout", a.guard(postOnly(a.apiAdminLogout)))
 	mux.HandleFunc("/_admin/api/status", a.guard(a.apiStatus))
-	mux.HandleFunc("/_admin/api/login/qr", a.guard(a.apiLoginQR))
-	mux.HandleFunc("/_admin/api/login/password", a.guard(a.apiLoginPassword))
-	mux.HandleFunc("/_admin/api/login/token", a.guard(a.apiLoginToken))
-	mux.HandleFunc("/_admin/api/logout", a.guard(a.apiLogout))
+	mux.HandleFunc("/_admin/api/login/qr", a.guard(postOnly(a.apiLoginQR)))
+	mux.HandleFunc("/_admin/api/login/password", a.guard(postOnly(a.apiLoginPassword)))
+	mux.HandleFunc("/_admin/api/login/token", a.guard(postOnly(a.apiLoginToken)))
+	mux.HandleFunc("/_admin/api/logout", a.guard(postOnly(a.apiLogout)))
 	mux.HandleFunc("/_admin/api/qr.png", a.guard(a.apiQR))
 	mux.HandleFunc("/_admin/api/quota", a.guard(a.apiQuota))
 	mux.HandleFunc("/_admin/api/space", a.guard(a.apiSpace))
 	mux.HandleFunc("/_admin/api/list", a.guard(a.apiList))
-	mux.HandleFunc("/_admin/api/mkdir", a.guard(a.apiMkdir))
-	mux.HandleFunc("/_admin/api/rename", a.guard(a.apiRename))
-	mux.HandleFunc("/_admin/api/delete", a.guard(a.apiDelete))
-	mux.HandleFunc("/_admin/api/move", a.guard(a.apiMove))
-	mux.HandleFunc("/_admin/api/copy", a.guard(a.apiCopy))
-	mux.HandleFunc("/_admin/api/upload", a.guard(a.apiUpload))
+	mux.HandleFunc("/_admin/api/mkdir", a.guard(postOnly(a.apiMkdir)))
+	mux.HandleFunc("/_admin/api/rename", a.guard(postOnly(a.apiRename)))
+	mux.HandleFunc("/_admin/api/delete", a.guard(postOnly(a.apiDelete)))
+	mux.HandleFunc("/_admin/api/move", a.guard(postOnly(a.apiMove)))
+	mux.HandleFunc("/_admin/api/copy", a.guard(postOnly(a.apiCopy)))
+	mux.HandleFunc("/_admin/api/upload", a.guard(postOnly(a.apiUpload)))
 	mux.HandleFunc("/_admin/api/download", a.guard(a.apiDownload))
 	mux.HandleFunc("/_admin/api/settings", a.guard(a.apiSettings))
 	mux.HandleFunc("/_admin/api/logs", a.guard(a.apiLogs))
-	mux.HandleFunc("/_admin/api/logs/clear", a.guard(a.apiLogsClear))
+	mux.HandleFunc("/_admin/api/logs/clear", a.guard(postOnly(a.apiLogsClear)))
 	mux.HandleFunc("/_admin/api/browse", a.guard(a.apiBrowse))
 	mux.HandleFunc("/_admin/api/fuse", a.guard(a.apiFuse))
-	mux.HandleFunc("/_admin/api/fuse/mount", a.guard(a.apiFuseMount))
-	mux.HandleFunc("/_admin/api/fuse/unmount", a.guard(a.apiFuseUnmount))
-	mux.HandleFunc("/_admin/api/refresh", a.guard(a.apiRefresh))
+	mux.HandleFunc("/_admin/api/fuse/mount", a.guard(postOnly(a.apiFuseMount)))
+	mux.HandleFunc("/_admin/api/fuse/unmount", a.guard(postOnly(a.apiFuseUnmount)))
+	mux.HandleFunc("/_admin/api/refresh", a.guard(postOnly(a.apiRefresh)))
 	return mux
+}
+
+// checkCSRF 校验写请求的自定义头与 Origin/Referer。
+// 有副作用的接口统一要求 POST，GET/HEAD 保持幂等，避免绕过校验。
+func checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	if r.Header.Get("X-Requested-With") != "tianyi-admin" {
+		respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
+		return false
+	}
+	for _, header := range []string{"Origin", "Referer"} {
+		value := r.Header.Get(header)
+		if value == "" {
+			continue
+		}
+		u, err := url.Parse(value)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Admin) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Query().Get("space") == "family" && !a.client.FamilyEnabled() {
-			respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
-			return
-		}
 		if !a.checkAdmin(r) {
 			// 不返回 WWW-Authenticate，避免浏览器弹出带用户名的 Basic 认证框
 			respondErr(w, http.StatusUnauthorized, errors.New("需要登录管理页面"))
 			return
 		}
-		// CSRF 防护：写操作必须带自定义头，且 Origin/Referer（若存在）必须与当前 Host 一致
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if r.Header.Get("X-Requested-With") != "tianyi-admin" {
-				respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
-				return
-			}
-			for _, header := range []string{"Origin", "Referer"} {
-				value := r.Header.Get(header)
-				if value == "" {
-					continue
-				}
-				u, err := url.Parse(value)
-				if err != nil || !strings.EqualFold(u.Host, r.Host) {
-					respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
-					return
-				}
-			}
+		// 家庭云开关属于内部状态，放在鉴权之后，避免未认证探测
+		if r.URL.Query().Get("space") == "family" && !a.client.FamilyEnabled() {
+			respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
+			return
+		}
+		if !checkCSRF(w, r) {
+			return
 		}
 		h(w, r)
 	}
 }
 
-// csrfOnly 只做方法与 CSRF 头校验，不校验登录（用于登录接口本身）
+// csrfOnly 只做 CSRF 校验，不校验登录（用于登录接口本身）
 func (a *Admin) csrfOnly(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if r.Header.Get("X-Requested-With") != "tianyi-admin" {
-				respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
-				return
-			}
-			for _, header := range []string{"Origin", "Referer"} {
-				value := r.Header.Get(header)
-				if value == "" {
-					continue
-				}
-				u, err := url.Parse(value)
-				if err != nil || !strings.EqualFold(u.Host, r.Host) {
-					respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
-					return
-				}
-			}
+		if !checkCSRF(w, r) {
+			return
+		}
+		h(w, r)
+	}
+}
+
+// postOnly 限制有副作用的接口只接受 POST。
+func postOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			respondErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+			return
 		}
 		h(w, r)
 	}
@@ -258,6 +275,7 @@ func (a *Admin) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	if !a.checkAdmin(r) {
 		_, _ = w.Write(loginHTML)
 		return

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"net/http"
@@ -82,6 +84,20 @@ func newClient() *cloud189.Client {
 		if err := c.SetAdminPassword(p); err != nil {
 			fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
 		}
+	}
+	// 管理端不允许无密码访问：历史配置或向导留空时自动生成一次性初始密码。
+	if c.AdminPassword() == "" {
+		b := make([]byte, 12)
+		if _, err := rand.Read(b); err != nil {
+			fmt.Fprintln(os.Stderr, "生成管理端密码失败:", err)
+			os.Exit(1)
+		}
+		pass := hex.EncodeToString(b)
+		if err := c.SetAdminPassword(pass); err != nil {
+			fmt.Fprintln(os.Stderr, "保存管理端密码失败:", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "管理端初始密码（已写入 %s）: %s\n", cloud189.ConfigPath(), pass)
 	}
 	return c
 }

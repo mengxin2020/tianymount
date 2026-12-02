@@ -1,7 +1,12 @@
 package webdav
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
 )
@@ -30,5 +35,83 @@ func TestCachedObjectPreservesModifyTime(t *testing.T) {
 	}
 	if got := obj.GetSize(); got != 12 {
 		t.Fatalf("cached size = %d", got)
+	}
+}
+
+// 顺序读跨越整个预取窗口时返回的数据必须与源文件逐字节一致。
+// 早期实现只推进 pos 不推进 body，窗口耗尽后会从旧偏移继续读，导致文件损坏。
+func TestPrefetchSequentialReadMatchesSource(t *testing.T) {
+	data := make([]byte, 12*1024*1024+123) // 超过 4×2MB 的预取窗口
+	for i := range data {
+		data[i] = byte((i*31 + 7) % 251)
+	}
+	var opens int64
+	f := &file{obj: &cloud189.File{ID: "f", Size: int64(len(data))}, size: int64(len(data))}
+	f.download = func(_ string, off int64) (io.ReadCloser, error) {
+		if off < 0 || off > int64(len(data)) {
+			return nil, fmt.Errorf("invalid offset %d", off)
+		}
+		atomic.AddInt64(&opens, 1)
+		return io.NopCloser(bytes.NewReader(data[off:])), nil
+	}
+	defer f.Close()
+
+	buf := make([]byte, 32*1024)
+	n, err := f.Read(buf[:1024])
+	if err != nil || n != 1024 {
+		t.Fatalf("first read = %d, %v", n, err)
+	}
+	// 等预取块全部就绪，保证测试稳定覆盖“缓存命中后 body 未推进”的路径
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f.chunkMu.RLock()
+		count := len(f.chunks)
+		f.chunkMu.RUnlock()
+		if count == prefetchAheadMax || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	got := make([]byte, 0, len(data))
+	got = append(got, buf[:n]...)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			got = append(got, buf[:n]...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read failed at %d: %v", len(got), err)
+		}
+		if n == 0 {
+			t.Fatal("read made no progress")
+		}
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("sequential read corrupted: got %d bytes, want %d bytes", len(got), len(data))
+	}
+	if opens < 2 {
+		t.Fatalf("expected a fresh stream after cache window was exhausted, opens=%d", opens)
+	}
+}
+
+func TestPrefetchStopsAfterClose(t *testing.T) {
+	f := &file{obj: &cloud189.File{ID: "f"}, size: 1 << 24}
+	f.download = func(_ string, off int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(make([]byte, 2<<20))), nil
+	}
+	f.startPrefetch(0)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Close 之后再次调用不应启动新的 goroutine 或写入已清空的 chunks
+	f.startPrefetch(0)
+	f.chunkMu.RLock()
+	defer f.chunkMu.RUnlock()
+	if len(f.chunks) != 0 {
+		t.Fatalf("chunks populated after close: %d", len(f.chunks))
 	}
 }

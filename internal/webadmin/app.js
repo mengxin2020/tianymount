@@ -14,12 +14,9 @@
     selected: {},
     status: null,
     fileRoot: '',
-    fileLocked: false,
     fileReadOnly: false,
     fuseDefault: '',
-    quotaAt: 0,
-    uploading: 0,
-    pendingUploads: 0
+    quotaAt: 0
   };
 
   function $(s, root) { return (root || document).querySelector(s); }
@@ -279,7 +276,7 @@
   });
 
   $('#btnRefresh').addEventListener('click', function () {
-    api('/_admin/api/refresh').then(function (d) { toast(d.msg || '状态正常'); loadStatus(); })
+    post('/_admin/api/refresh').then(function (d) { toast(d.msg || '状态正常'); loadStatus(); })
       .catch(function (e) { toast(e.message, true); });
   });
 
@@ -370,7 +367,6 @@
       }).then(function (d) {
         toast(d.msg || '已保存');
         state.fileRoot = String(d.file_root || '').replace(/^\/+|\/+$/g, '');
-        state.fileLocked = !!d.file_root_locked;
         rootInput.value = state.fileRoot;
         updateRootChip();
         rootPop.hidden = true;
@@ -382,10 +378,17 @@
         .then(function () { btn.disabled = false; });
     });
 
+    // 搜索条件变化时清空勾选，避免全选/批量操作命中搜索过滤后不可见的项
+    this.search.addEventListener('input', function () {
+      self.selected = {}; self.checkAll.checked = false;
+    });
     this.checkAll.addEventListener('change', function () {
-      var on = this.checked; self.selected = {};
-      self.items.forEach(function (_, i) { self.selected[i] = on; });
-      $$('[data-check]', self.el).forEach(function (cb) { cb.checked = on; });
+      var on = this.checked, q = (self.search.value || '').trim().toLowerCase();
+      self.selected = {};
+      self.items.forEach(function (it, i) {
+        if (!q || it.name.toLowerCase().indexOf(q) >= 0) self.selected[i] = on;
+      });
+      $$('[data-check]', self.el).forEach(function (cb) { cb.checked = !!self.selected[Number(cb.getAttribute('data-check'))]; });
     });
     this.crumb.addEventListener('click', function (ev) {
       var a = ev.target.closest('[data-crumb]'); if (!a) return;
@@ -437,11 +440,17 @@
     });
   }
 
-  Panel.prototype.load = function () {
+  Panel.prototype.load = function (retried) {
     var self = this;
     if (!state.loggedIn) { this.body.innerHTML = '<tr><td colspan="5" class="loading">请先在「概览」登录</td></tr>'; return; }
     this.body.innerHTML = '<tr><td colspan="5" class="loading">加载中…</td></tr>';
     api('/_admin/api/list?space=' + encodeURIComponent(this.space) + '&path=' + encodeURIComponent(this.path)).then(function (d) {
+      // 根目录在另一个空间不可用（GET 不写配置），由前端显式回退一次
+      if (d.root_invalid && !retried && self.path) {
+        self.path = '';
+        self.load(true);
+        return;
+      }
       self.items = d.items || [];
       self.path = d.path || '';
       self.selected = {}; self.checkAll.checked = false;
@@ -630,9 +639,7 @@
     if (state.familyEnabled && panels.family) panels.family.loadFuse();
   }
 
-  // ---- 布局固定为上下结构（兼容旧按钮：如存在则同步文案）----
-  var layoutVal = $('#layoutVal');
-  if (layoutVal) layoutVal.textContent = '上下';
+  // ---- 布局固定为上下结构 ----
   $$('.dual-space').forEach(function (d) { d.classList.add('single'); });
 
   // ---- 工具栏快捷设置（个人云 / 家庭云各一组）----

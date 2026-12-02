@@ -21,8 +21,20 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Vet
+        run: go vet ./...
+
       - name: Test
         run: go test ./...
+
+      - name: Race test
+        run: go test -race ./...
+
+      - name: Frontend syntax check
+        run: node --check internal/webadmin/app.js
+
+      - name: Packaging script syntax check
+        run: python3 -m py_compile scripts/build-fpk.py
 
       - name: Build x86 and ARM64 FPK
         run: bash scripts/build.sh
