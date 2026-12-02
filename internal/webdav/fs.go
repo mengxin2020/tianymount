@@ -106,20 +106,26 @@ func (fs *FileSystem) cacheKey(name string) string {
 var pathCache sync.Map
 
 type cachedObject struct {
-	id    string
-	isDir bool
-	size  int64
+	id         string
+	isDir      bool
+	size       int64
+	modifyTime string
 }
 
 func cacheOf(obj cloud189.Object) cachedObject {
-	return cachedObject{id: obj.GetID(), isDir: obj.IsDir(), size: obj.GetSize()}
+	return cachedObject{
+		id:         obj.GetID(),
+		isDir:      obj.IsDir(),
+		size:       obj.GetSize(),
+		modifyTime: obj.GetModifyTime(),
+	}
 }
 
 func (c cachedObject) object(name string) cloud189.Object {
 	if c.isDir {
-		return &cloud189.Folder{ID: c.id, Name: name}
+		return &cloud189.Folder{ID: c.id, Name: name, ModifyTime: c.modifyTime}
 	}
-	return &cloud189.File{ID: c.id, Name: name, Size: c.size}
+	return &cloud189.File{ID: c.id, Name: name, Size: c.size, ModifyTime: c.modifyTime}
 }
 
 // 目录列表缓存：GetByPath 会逐级 findChild（每级一次 API），深层路径很慢。
