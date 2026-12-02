@@ -78,6 +78,9 @@ func (fs *FileSystem) invalidateCache() {
 		}
 		return true
 	})
+	// 必须同时清云客户端的路径/列表缓存：GetByPath/Move 用的是客户端缓存，
+	// 只清 WebDAV 层会让写操作拿到旧 fileId，导致 MOVE 任务失败。
+	fs.client.InvalidateCaches()
 }
 
 // Base 当前对外暴露的云盘根目录
@@ -872,6 +875,11 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 func (fs *FileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	obj, err := fs.resolve(name)
 	if err != nil {
+		// 云端 findChild 返回 "not found: xxx" 普通错误；WebDAV 协议层
+		// （如 moveFiles 的 Stat(dst)）依赖 os.ErrNotExist 判断目标是否存在。
+		if strings.HasPrefix(err.Error(), "not found:") {
+			return nil, os.ErrNotExist
+		}
 		return nil, err
 	}
 	return &fileInfo{obj: obj, name: cleanPath(name)}, nil
