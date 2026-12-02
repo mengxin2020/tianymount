@@ -48,7 +48,7 @@ func InvalidateCaches() { invalidateWebDAVCache() }
 
 // invalidateWebDAVCache 清空全部路径与目录列表缓存（根目录切换时调用）
 func invalidateWebDAVCache() {
-	atomic.AddUint64(&cacheGen, 1)
+	bumpAllGens()
 	pathCache.Range(func(k, _ interface{}) bool {
 		pathCache.Delete(k)
 		return true
@@ -64,8 +64,8 @@ func invalidateWebDAVCache() {
 
 // invalidateCache 只清理当前空间/根目录下的缓存，避免一次写操作把另一个空间的缓存也清掉。
 func (fs *FileSystem) invalidateCache() {
-	atomic.AddUint64(&cacheGen, 1)
 	prefix := fs.spaceKey() + fs.Base() + "\x00"
+	bumpGen(prefix)
 	pathCache.Range(func(k, _ interface{}) bool {
 		if strings.HasPrefix(k.(string), prefix) {
 			pathCache.Delete(k)
@@ -141,9 +141,33 @@ const (
 // 避免独立计数与 sync.Map 交错造成漂移（计数为负后容量控制永久失效）。
 var pathCacheWrites uint32
 
-// cacheGen 每次整体失效后递增，写入时记录代次；
-// 读取时丢弃代次不匹配的条目，避免 in-flight 结果在失效后回填旧数据。
-var cacheGen uint64
+// cacheGens 按空间/根目录前缀维护代次：写入时记录，读取时丢弃代次不匹配的条目，
+// 既避免 in-flight 回填旧数据，又不会因某个空间的写操作让其他空间缓存一起失效。
+var cacheGens sync.Map // prefix -> *uint64
+
+func prefixOfKey(key string) string {
+	if i := strings.LastIndex(key, "\x00"); i >= 0 {
+		return key[:i+1]
+	}
+	return key
+}
+
+func genOf(prefix string) uint64 {
+	v, _ := cacheGens.LoadOrStore(prefix, new(uint64))
+	return atomic.LoadUint64(v.(*uint64))
+}
+
+func bumpGen(prefix string) {
+	v, _ := cacheGens.LoadOrStore(prefix, new(uint64))
+	atomic.AddUint64(v.(*uint64), 1)
+}
+
+func bumpAllGens() {
+	cacheGens.Range(func(_, v interface{}) bool {
+		atomic.AddUint64(v.(*uint64), 1)
+		return true
+	})
+}
 
 type cachedObject struct {
 	id         string
@@ -156,7 +180,7 @@ type cachedObject struct {
 
 func storePathCache(key string, v cachedObject) {
 	v.at = time.Now()
-	v.gen = atomic.LoadUint64(&cacheGen)
+	v.gen = genOf(prefixOfKey(key))
 	pathCache.Store(key, v)
 	// 每 64 次写入遍历一次，清过期项并检查容量；整体失效而非维护易漂移的计数器
 	if atomic.AddUint32(&pathCacheWrites, 1)%64 != 0 {
@@ -189,7 +213,7 @@ func loadPathCache(key string) (cachedObject, bool) {
 		return cachedObject{}, false
 	}
 	e := v.(cachedObject)
-	if e.gen != atomic.LoadUint64(&cacheGen) || time.Since(e.at) >= objectCacheTTL {
+	if e.gen != genOf(prefixOfKey(key)) || time.Since(e.at) >= objectCacheTTL {
 		return cachedObject{}, false
 	}
 	return e, true
@@ -227,7 +251,7 @@ var dirListLocks sync.Map // key: 同上，用于 singleflight，避免并发 mi
 
 func (fs *FileSystem) cachedDirList(parentID string) ([]cloud189.Object, error) {
 	key := fs.spaceKey() + fs.Base() + "\x00" + parentID
-	curGen := atomic.LoadUint64(&cacheGen)
+	curGen := genOf(prefixOfKey(key))
 	if v, ok := dirListCache.Load(key); ok {
 		e, ok := v.(dirListEntry)
 		if ok && e.gen == curGen && time.Since(e.at) < dirListTTL {
@@ -241,7 +265,7 @@ func (fs *FileSystem) cachedDirList(parentID string) ([]cloud189.Object, error) 
 	// 双检：等待锁期间其他请求可能已经填充了缓存
 	if v, ok := dirListCache.Load(key); ok {
 		e, ok := v.(dirListEntry)
-		if ok && e.gen == atomic.LoadUint64(&cacheGen) && time.Since(e.at) < dirListTTL {
+		if ok && e.gen == genOf(prefixOfKey(key)) && time.Since(e.at) < dirListTTL {
 			return e.objs, nil
 		}
 	}
@@ -249,7 +273,7 @@ func (fs *FileSystem) cachedDirList(parentID string) ([]cloud189.Object, error) 
 	if err != nil {
 		return nil, err
 	}
-	if atomic.LoadUint64(&cacheGen) == curGen {
+	if genOf(prefixOfKey(key)) == curGen {
 		dirListCache.Store(key, dirListEntry{objs: objs, at: time.Now(), gen: curGen})
 	}
 	return objs, nil

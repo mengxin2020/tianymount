@@ -14,6 +14,7 @@ import (
 
 // cachePath 写入路径缓存，带 TTL 与容量上限（按写入时间淘汰最旧项）。
 func (c *Client) cachePath(path, id string) {
+	c.ensureCacheFresh()
 	c.cacheMu.Lock()
 	if len(c.pathCache) >= pathCacheMax {
 		var oldest string
@@ -35,6 +36,7 @@ func (c *Client) cachePath(path, id string) {
 
 // cachedPath 读取路径缓存；过期条目视为未命中。
 func (c *Client) cachedPath(path string) (string, bool) {
+	c.ensureCacheFresh()
 	c.cacheMu.RLock()
 	e, ok := c.pathCache[path]
 	c.cacheMu.RUnlock()
@@ -46,6 +48,7 @@ func (c *Client) cachedPath(path string) (string, bool) {
 
 // List 列出目录内容。短期缓存避免 WebDAV/FUSE 重复分页拉取同一大目录。
 func (c *Client) List(parentID string) ([]Object, error) {
+	c.ensureCacheFresh()
 	c.cacheMu.RLock()
 	if e, ok := c.listCache[parentID]; ok && time.Since(e.at) < listCacheTTL {
 		objects := e.objects
@@ -176,6 +179,7 @@ const (
 
 // DownloadURL 获取文件下载直链（5 分钟内复用，避免 FUSE 每次读取都打 API）
 func (c *Client) DownloadURL(fileID string) (string, error) {
+	c.ensureCacheFresh()
 	c.cacheMu.RLock()
 	if e, ok := c.downloadCache[fileID]; ok && time.Since(e.at) < downloadLinkTTL {
 		u := e.url
@@ -193,6 +197,7 @@ func (c *Client) DownloadURL(fileID string) (string, error) {
 
 // rememberDownloadURL 带容量上限地写入直链缓存
 func (c *Client) rememberDownloadURL(fileID, u string) {
+	c.ensureCacheFresh()
 	c.cacheMu.Lock()
 	if len(c.downloadCache) >= downloadLinkMax {
 		oldestKey, oldestAt := "", time.Time{}
@@ -238,6 +243,7 @@ func (c *Client) fetchDownloadURL(fileID string) (string, error) {
 }
 
 func (c *Client) forgetDownloadURL(fileID string) {
+	c.ensureCacheFresh()
 	c.cacheMu.Lock()
 	delete(c.downloadCache, fileID)
 	c.cacheMu.Unlock()

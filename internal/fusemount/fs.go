@@ -82,13 +82,19 @@ type cacheKey struct {
 }
 
 type cacheEntry struct {
-	objs []cloud189.Object
-	at   time.Time
-	gen  uint64
+	objs      []cloud189.Object
+	at        time.Time
+	gen       uint64
+	globalGen uint64
 }
 
-// dirCacheGen 在失效时递增，避免网络请求期间回填写前数据
-var dirCacheGen uint64
+// 目录缓存代次：每个 Client 自己的代次避免跨空间互相失效；
+// 全局代次供“清空全部缓存”使用。代次存在 Client 中，不建以指针为 key 的注册表。
+var dirGlobalEpoch uint64
+
+func dirGenOf(c *cloud189.Client) uint64 { return atomic.LoadUint64(&c.DirCacheEpoch) }
+func dirGlobalOf() uint64                { return atomic.LoadUint64(&dirGlobalEpoch) }
+func bumpDirGen(c *cloud189.Client)      { atomic.AddUint64(&c.DirCacheEpoch, 1) }
 
 const dirCacheTTL = 30 * time.Second
 
@@ -101,9 +107,10 @@ var dirCacheLocks sync.Map // singleflight：并发 miss 只打一次 API
 
 func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 	k := cacheKey{client: c, id: id}
-	curGen := atomic.LoadUint64(&dirCacheGen)
+	curGen := dirGenOf(c)
+	curGlobal := dirGlobalOf()
 	dirCache.Lock()
-	if e, ok := dirCache.m[k]; ok && e.gen == curGen && time.Since(e.at) < dirCacheTTL {
+	if e, ok := dirCache.m[k]; ok && e.gen == curGen && e.globalGen == curGlobal && time.Since(e.at) < dirCacheTTL {
 		objs := e.objs
 		dirCache.Unlock()
 		return objs, nil
@@ -115,7 +122,7 @@ func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 	lock.Lock()
 	defer lock.Unlock()
 	dirCache.Lock()
-	if e, ok := dirCache.m[k]; ok && e.gen == atomic.LoadUint64(&dirCacheGen) && time.Since(e.at) < dirCacheTTL {
+	if e, ok := dirCache.m[k]; ok && e.gen == dirGenOf(c) && e.globalGen == dirGlobalOf() && time.Since(e.at) < dirCacheTTL {
 		objs := e.objs
 		dirCache.Unlock()
 		return objs, nil
@@ -128,8 +135,8 @@ func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 	}
 	dirCache.Lock()
 	// 失效后生成的旧结果不回填
-	if atomic.LoadUint64(&dirCacheGen) == curGen {
-		dirCache.m[k] = cacheEntry{objs: objs, at: time.Now(), gen: curGen}
+	if dirGenOf(c) == curGen && dirGlobalOf() == curGlobal {
+		dirCache.m[k] = cacheEntry{objs: objs, at: time.Now(), gen: curGen, globalGen: curGlobal}
 	}
 	dirCache.Unlock()
 	return objs, nil
@@ -137,14 +144,14 @@ func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 
 // InvalidateCaches 清空本包全部目录列表缓存，供管理端写操作后调用
 func InvalidateCaches() {
-	atomic.AddUint64(&dirCacheGen, 1)
+	atomic.AddUint64(&dirGlobalEpoch, 1)
 	dirCache.Lock()
 	dirCache.m = make(map[cacheKey]cacheEntry)
 	dirCache.Unlock()
 }
 
 func invalidateDirCache(c *cloud189.Client, ids ...string) {
-	atomic.AddUint64(&dirCacheGen, 1)
+	bumpDirGen(c)
 	dirCache.Lock()
 	if len(ids) == 0 {
 		for k := range dirCache.m {

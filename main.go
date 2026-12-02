@@ -301,10 +301,12 @@ func webdavCmd(args []string) {
 	// 8055：只提供网页管理端（/_admin），非 /_admin 一律 404；不做来源限制
 	adminHandler := adminSrv.Wrap(http.NotFoundHandler())
 	adminHTTP := &http.Server{Addr: *addr,
-		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second}
+		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout: 70 * time.Second}
 
 	// 5255：只提供 WebDAV，管理页路径不可达
 	davHTTP := &http.Server{Addr: *davAddr, ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout: 70 * time.Second,
 		Handler: accessLog(logKindDAV, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/_admin") {
 				http.NotFound(w, r)
@@ -328,17 +330,31 @@ func webdavCmd(args []string) {
 			fmt.Fprintln(os.Stderr, "服务错误:", err)
 		}
 	}
-	// 先停掉后台挂载，再卸载 FUSE，避免退出后遗留失效挂载点
+	// 卸载 FUSE 要快：App Center 的 stop 脚本 10 秒后会 kill -KILL。
+	// 用可选接口只卸载已存在的 Manager，避免 FuseUnmountFor("family") 在
+	// 没有实例时触发 FamilyList 网络请求（resty 超时 60 秒）。
 	mountCancel()
-	_ = fuseCtl.FuseUnmount()
-	_ = fuseCtl.FuseUnmountFor("family")
-	// 两个服务各自独立超时，避免管理端耗尽超时后直接切断在途的 WebDAV 上传/下载
-	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelAdmin()
-	_ = adminHTTP.Shutdown(adminCtx)
-	davCtx, cancelDAV := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancelDAV()
-	_ = davHTTP.Shutdown(davCtx)
+	if s, ok := fuseCtl.(interface{ Shutdown() }); ok {
+		s.Shutdown()
+	} else {
+		_ = fuseCtl.FuseUnmount()
+	}
+	// 两个服务并行关闭，总预算控制在 8 秒内（低于脚本的 10 秒 kill 窗口）。
+	shutdownDone := make(chan struct{}, 2)
+	go func() {
+		c, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = adminHTTP.Shutdown(c)
+		shutdownDone <- struct{}{}
+	}()
+	go func() {
+		c, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = davHTTP.Shutdown(c)
+		shutdownDone <- struct{}{}
+	}()
+	<-shutdownDone
+	<-shutdownDone
 }
 
 func lsCmd(args []string) {

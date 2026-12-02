@@ -50,6 +50,9 @@ func (a *Admin) cancelQRFlow() {
 		a.qrCancel = nil
 	}
 	a.loginGen++
+	// 同时废弃云侧的在途登录：QR 的 getSessionByRedirectURL 只校验 loginEpoch，
+	// 只改 admin 的 loginGen 挡不住已发出网络请求的二维码重新写回 token。
+	a.client.InvalidatePendingLogins()
 }
 
 func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {

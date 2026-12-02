@@ -94,6 +94,11 @@ func tooFrequent(kind string, r *http.Request, status int) bool {
 				delete(dedup.m, k)
 			}
 		}
+		// 突发大量唯一 URI 时旧条目都还在窗口内，上面的清理无效；
+		// 超过上限则整体丢弃，宁可少去重也不能无界增长。
+		if len(dedup.m) > 4000 {
+			dedup.m = make(map[string]time.Time)
+		}
 	}
 	return false
 }

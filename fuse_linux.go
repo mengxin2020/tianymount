@@ -68,8 +68,25 @@ func (m *multiFuse) familyID() string {
 // ResetFamily 在换账号/换家庭后丢弃旧的家庭云 Manager 与派生客户端
 func (m *multiFuse) ResetFamily() {
 	m.familyMu.Lock()
+	old := m.family
 	m.family = nil
 	m.familyMu.Unlock()
+	// 必须先卸载旧挂载点再丢弃 Manager，否则旧 server 仍绑定旧 familyID 服务，
+	// 且新 Manager 会因挂载点被占用而无法挂载。
+	if old != nil {
+		_ = old.FuseUnmount()
+	}
+}
+
+// Shutdown 只卸载已存在的挂载，不触发 FamilyList 等网络调用，供进程退出使用
+func (m *multiFuse) Shutdown() {
+	m.familyMu.Lock()
+	fam := m.family
+	m.familyMu.Unlock()
+	if fam != nil {
+		_ = fam.FuseUnmount()
+	}
+	_ = m.personal.FuseUnmount()
 }
 
 func (m *multiFuse) FuseStatus() map[string]interface{}    { return m.personal.FuseStatus() }

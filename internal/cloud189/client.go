@@ -10,10 +10,10 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -25,6 +25,7 @@ type Client struct {
 	// 若各用一把锁，刷新 token 时会写同一块内存而产生数据竞争。
 	mu         *sync.RWMutex
 	cfg        *Config
+	rootCfg    *Config // 指向主客户端配置；派生客户端只回写 token 到它，避免污染空间设置
 	token      *TokenInfo
 	client     *resty.Client
 	stream     *http.Client // 无总超时，但连接/响应头有超时，用于大文件上传/下载
@@ -34,8 +35,10 @@ type Client struct {
 	// DownloadCache fileId→下载直链缓存（FUSE 顺序读/随机 seek 避免每次打 API）
 	downloadCache map[string]downloadLink
 	// ListCache parentID→目录列表缓存（WebDAV/FUSE 共享，避免重复分页拉取）
-	listCache map[string]listCacheEntry
-	cacheMu   sync.RWMutex
+	listCache     map[string]listCacheEntry
+	cacheMu       sync.RWMutex
+	cacheEpoch    uint64 // 与全局 cacheEpoch 对比，惰性失效
+	DirCacheEpoch uint64 // FUSE 目录缓存按客户端失效（导出供 fusemount 使用）
 
 	// loginEpoch 防止旧的登录流程在换账号后写回 token
 	loginEpoch uint64
@@ -55,6 +58,28 @@ func (c *Client) validLoginEpoch(e uint64) bool {
 	defer c.mu.RUnlock()
 	return e == c.loginEpoch
 }
+
+// applyTokenIfEpoch 在**同一把锁内**校验代次并写入 token，
+// 消除"校验后、写入前"被新登录抢占的 TOCTOU 窗口。
+func (c *Client) applyTokenIfEpoch(e uint64, token TokenInfo) bool {
+	c.mu.Lock()
+	if c.loginEpoch != e {
+		c.mu.Unlock()
+		return false
+	}
+	if c.token == nil {
+		c.token = &token
+	} else {
+		*c.token = token
+	}
+	c.mu.Unlock()
+	c.clearCaches()
+	return true
+}
+
+// InvalidatePendingLogins 废弃所有在途登录流程，使它们取回 session 后不会写回 token。
+// 退出登录/刷新状态时调用，避免旧二维码把账号重新登录回来。
+func (c *Client) InvalidatePendingLogins() { c.newLoginEpoch() }
 
 type downloadLink struct {
 	url string
@@ -129,6 +154,7 @@ func New(cfg *Config) (*Client, error) {
 	c := &Client{
 		mu:            &sync.RWMutex{},
 		cfg:           cfg,
+		rootCfg:       cfg,
 		client:        restyClient,
 		stream:        newStreamClient(jar),
 		pathCache:     make(map[string]pathCacheEntry),
@@ -137,7 +163,6 @@ func New(cfg *Config) (*Client, error) {
 	}
 	// 必须在任何可能提前 return 的 token 刷新之前注册，
 	// 否则缓存统一失效会漏掉该客户端。
-	registerClient(c)
 	if cfg.AccessToken != "" {
 		c.token = &TokenInfo{AccessToken: cfg.AccessToken, RefreshToken: cfg.RefreshToken}
 		if err := c.RefreshSession(); err != nil {
@@ -192,6 +217,7 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 		cfg.FileRootPath = ""
 	}
 	cc.cfg = &cfg
+	cc.rootCfg = c.rootCfg // token 只回写到主配置，避免家庭云副本覆盖全局空间/根目录设置
 	// 首次登录前派生时主客户端 token 可能为 nil。先创建一个空的共享对象，
 	// 这样登录 applyToken 原地写入后所有已派生客户端立即可见。
 	c.mu.Lock()
@@ -200,7 +226,6 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 	}
 	cc.token = c.token // 共享 token 指针：任一方刷新 session，另一方立即生效
 	c.mu.Unlock()
-	registerClient(cc)
 	return cc
 }
 
@@ -350,36 +375,28 @@ func (c *Client) clearCaches() {
 // 管理端的派生客户端各有独立缓存，只清派生实例会留下主 WebDAV/FUSE 上下文的旧数据。
 func (c *Client) InvalidateCaches() { c.clearCaches() }
 
-// allClients 记录进程内所有 Client（含 ForSpace 派生的实例），
-// 用于在写操作后统一清理全部缓存，避免漏掉派生客户端。
-var allClients = struct {
-	sync.Mutex
-	m map[*Client]struct{}
-}{m: make(map[*Client]struct{})}
+// cacheEpoch 全局缓存代次：管理端写操作只递增它，不做客户端注册表。
+// 每个 Client 在使用缓存前对比代次，发现落后则惰性清空——
+// 避免 map[*Client] 强引用导致的永久泄漏，也不需要 weak/finalizer。
+var cacheEpoch uint64
 
-func registerClient(c *Client) {
-	allClients.Lock()
-	allClients.m[c] = struct{}{}
-	allClients.Unlock()
-	// 派生客户端频繁创建（每次登录/换空间），用 finalizer 注销，避免注册表只增不减
-	runtime.SetFinalizer(c, func(c *Client) {
-		allClients.Lock()
-		delete(allClients.m, c)
-		allClients.Unlock()
-	})
-}
+// InvalidateAllClients 递增全局缓存代次，所有客户端下次访问缓存时自动失效。
+func InvalidateAllClients() { atomic.AddUint64(&cacheEpoch, 1) }
 
-// InvalidateAllClients 清理所有已知客户端的云 API 缓存。
-func InvalidateAllClients() {
-	allClients.Lock()
-	list := make([]*Client, 0, len(allClients.m))
-	for c := range allClients.m {
-		list = append(list, c)
+// ensureCacheFresh 惰性清理由全局代次触发的缓存失效
+func (c *Client) ensureCacheFresh() {
+	want := atomic.LoadUint64(&cacheEpoch)
+	if atomic.LoadUint64(&c.cacheEpoch) == want {
+		return
 	}
-	allClients.Unlock()
-	for _, c := range list {
-		c.clearCaches()
+	c.cacheMu.Lock()
+	if atomic.LoadUint64(&c.cacheEpoch) != want {
+		c.pathCache = make(map[string]pathCacheEntry)
+		c.downloadCache = make(map[string]downloadLink)
+		c.listCache = make(map[string]listCacheEntry)
+		atomic.StoreUint64(&c.cacheEpoch, want)
 	}
+	c.cacheMu.Unlock()
 }
 
 func (c *Client) IsLoggedIn() bool {
@@ -589,11 +606,21 @@ func (c *Client) applyToken(token TokenInfo) {
 
 func (c *Client) saveTokens() {
 	c.mu.Lock()
-	if c.token != nil {
-		c.cfg.AccessToken = c.token.AccessToken
-		c.cfg.RefreshToken = c.token.RefreshToken
+	// 只回写 token 到主配置：ForSpace 派生客户端的 cfg 是空间快照
+	// （CloudSpace=family、FileRootPath=""），整份落盘会覆盖用户的空间/根目录设置。
+	cfg := c.rootCfg
+	if cfg == nil {
+		cfg = c.cfg
 	}
-	_ = c.cfg.Save()
+	if c.token != nil {
+		cfg.AccessToken = c.token.AccessToken
+		cfg.RefreshToken = c.token.RefreshToken
+		if c.cfg != cfg {
+			c.cfg.AccessToken = cfg.AccessToken
+			c.cfg.RefreshToken = cfg.RefreshToken
+		}
+	}
+	_ = cfg.Save()
 	c.mu.Unlock()
 }
 
@@ -903,10 +930,9 @@ func (c *Client) getSessionByRedirectURL(redirectURL string, epoch uint64) error
 	if token.ResCode != 0 {
 		return errors.New(token.ResMessage)
 	}
-	if !c.validLoginEpoch(epoch) {
+	if !c.applyTokenIfEpoch(epoch, token) {
 		return errors.New("登录已被其他方式取代，忽略旧的登录结果")
 	}
-	c.applyToken(token)
 	c.saveTokens()
 	return c.RefreshSession()
 }
