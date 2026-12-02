@@ -65,6 +65,13 @@ func (m *multiFuse) familyID() string {
 	return fid
 }
 
+// ResetFamily 在换账号/换家庭后丢弃旧的家庭云 Manager 与派生客户端
+func (m *multiFuse) ResetFamily() {
+	m.familyMu.Lock()
+	m.family = nil
+	m.familyMu.Unlock()
+}
+
 func (m *multiFuse) FuseStatus() map[string]interface{}    { return m.personal.FuseStatus() }
 func (m *multiFuse) FuseMount(mp string, allow bool) error { return m.personal.FuseMount(mp, allow) }
 func (m *multiFuse) FuseUnmount() error                    { return m.personal.FuseUnmount() }

@@ -34,21 +34,28 @@ func NewMultiFileSystem(personal *cloud189.Client, familyProvider func() *cloud1
 
 // SetFamilyEnabled 在家庭云开关变化时重置缓存，使下次访问按最新状态重新派生。
 func (m *MultiFileSystem) SetFamilyEnabled(enabled bool) {
+	m.ResetFamily()
+}
+
+// ResetFamily 清除家庭云上下文，下次访问重新派生
+// （换账号/换家庭/网络抖动后必须调用，否则会一直使用旧 familyID）。
+func (m *MultiFileSystem) ResetFamily() {
 	m.familyMu.Lock()
-	defer m.familyMu.Unlock()
 	m.familyTried = false
 	m.family = nil
+	m.familyMu.Unlock()
 }
 
 func (m *MultiFileSystem) familyFS() *FileSystem {
 	m.familyMu.Lock()
 	defer m.familyMu.Unlock()
 	if !m.familyTried {
-		m.familyTried = true
+		// 只有真正拿到客户端才算"已尝试"；网络抖动返回 nil 时下次请求还应重试
 		if m.familyProvide != nil {
 			if c := m.familyProvide(); c != nil {
 				m.family = NewFileSystem(c)
 				m.family.SetReadOnly(m.personal.ReadOnly())
+				m.familyTried = true
 			}
 		}
 	}
@@ -67,8 +74,13 @@ func (m *MultiFileSystem) SetReadOnly(ro bool) {
 }
 
 // splitName 判断路径属于家庭云还是个人云，并返回去掉虚拟前缀后的子路径。
-func splitName(name string) (bool, string) {
+// 只有家庭云真的可用时才把同名前缀当成虚拟目录，
+// 避免个人云根目录下真实存在的「家庭云」文件夹被遮蔽。
+func (m *MultiFileSystem) splitName(name string) (bool, string) {
 	name = strings.Trim(cleanPath(name), "/")
+	if m.familyFS() == nil {
+		return false, name
+	}
 	if name == familyPrefix {
 		return true, ""
 	}
@@ -79,7 +91,7 @@ func splitName(name string) (bool, string) {
 }
 
 func (m *MultiFileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
-	family, sub := splitName(name)
+	family, sub := m.splitName(name)
 	if !family {
 		return m.personal.Mkdir(ctx, name, perm)
 	}
@@ -94,7 +106,7 @@ func (m *MultiFileSystem) Mkdir(ctx context.Context, name string, perm os.FileMo
 }
 
 func (m *MultiFileSystem) RemoveAll(ctx context.Context, name string) error {
-	family, sub := splitName(name)
+	family, sub := m.splitName(name)
 	if !family {
 		return m.personal.RemoveAll(ctx, name)
 	}
@@ -109,8 +121,8 @@ func (m *MultiFileSystem) RemoveAll(ctx context.Context, name string) error {
 }
 
 func (m *MultiFileSystem) Rename(ctx context.Context, oldName, newName string) error {
-	oldFamily, oldSub := splitName(oldName)
-	newFamily, newSub := splitName(newName)
+	oldFamily, oldSub := m.splitName(oldName)
+	newFamily, newSub := m.splitName(newName)
 	if oldFamily != newFamily {
 		return errors.New("不能跨空间移动或重命名")
 	}
@@ -128,7 +140,7 @@ func (m *MultiFileSystem) Rename(ctx context.Context, oldName, newName string) e
 }
 
 func (m *MultiFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	family, sub := splitName(name)
+	family, sub := m.splitName(name)
 	if !family {
 		return m.personal.Stat(ctx, name)
 	}
@@ -147,7 +159,7 @@ func (m *MultiFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, e
 }
 
 func (m *MultiFileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
-	family, sub := splitName(name)
+	family, sub := m.splitName(name)
 	if family {
 		f := m.familyFS()
 		if f == nil {
@@ -191,7 +203,17 @@ func (d *multiRootDir) Readdir(count int) ([]os.FileInfo, error) {
 			return nil, err
 		}
 		if d.fs.familyFS() != nil {
-			ents = append(ents, virtualDirInfo{name: familyPrefix})
+			// 个人云根目录已有同名真实目录时不追加虚拟目录，避免遮蔽真实文件
+			exists := false
+			for _, e := range ents {
+				if e.Name() == familyPrefix {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				ents = append(ents, virtualDirInfo{name: familyPrefix})
+			}
 		}
 		d.ents = ents
 	}

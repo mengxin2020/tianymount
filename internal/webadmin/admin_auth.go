@@ -16,7 +16,7 @@ import (
 )
 
 // checkAdmin 校验管理端身份。
-// 密码为空时不再直接放行：安装/启动时必须生成管理密码（见 main.newClient）。
+// 密码为空时不再直接放行：启动网页服务时由 main.ensureAdminPassword 生成管理密码。
 func (a *Admin) checkAdmin(r *http.Request) bool {
 	pass := a.client.AdminPassword()
 	if pass == "" {

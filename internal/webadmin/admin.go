@@ -2,6 +2,7 @@ package webadmin
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
+	"github.com/tianyi-mount/tianyi-mount/internal/fusemount"
+	"github.com/tianyi-mount/tianyi-mount/internal/webdav"
 )
 
 //go:embed index.html
@@ -42,6 +45,7 @@ type Admin struct {
 	fuse           FuseController
 	onRootChange   func(root string, readOnly bool)
 	onFamilyChange func(enabled bool)
+	onSpaceChange  func(familyID string)
 
 	// 个人云 / 家庭云的独立文件浏览上下文（共享登录态，独立缓存）
 	spaceMu     sync.Mutex
@@ -55,6 +59,8 @@ type Admin struct {
 	qrContent string
 	qrAt      time.Time
 	errMsg    string
+	qrCancel  context.CancelFunc // 取消仍在轮询的二维码登录
+	loginGen  uint64             // 登录代次，防止旧的扫码结果覆盖新登录态
 
 	// 管理端会话：签名密钥与密码解耦，并保留服务端会话表以支持主动吊销
 	authSecret [32]byte
@@ -83,6 +89,11 @@ func (a *Admin) ResetSpaceClients() {
 	a.familyCLI = nil
 	a.familyCLIID = ""
 	a.spaceMu.Unlock()
+	// 换账号/切换空间后 WebDAV/FUSE 的家庭云上下文也必须重建
+	if a.onSpaceChange != nil {
+		_, fid := a.client.SpaceConfig()
+		a.onSpaceChange(fid)
+	}
 }
 
 func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
@@ -145,6 +156,9 @@ func (a *Admin) SetRootChangeHook(f func(root string, readOnly bool)) { a.onRoot
 
 // SetFamilyChangeHook 家庭云开关变化后的回调（用于同步 WebDAV 与 FUSE）
 func (a *Admin) SetFamilyChangeHook(f func(enabled bool)) { a.onFamilyChange = f }
+
+// SetSpaceChangeHook 云空间/家庭 ID 切换后的回调（重置 WebDAV/FUSE 的家庭云上下文）
+func (a *Admin) SetSpaceChangeHook(f func(familyID string)) { a.onSpaceChange = f }
 
 // AuthWebDAV 校验 WebDAV 基本认证；未配置用户名时 required=false（不启用认证）
 func (a *Admin) AuthWebDAV(user, pass string) (ok bool, required bool) {
@@ -232,10 +246,12 @@ func (a *Admin) guard(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(w, r)
-		// 管理端写操作后清主客户端缓存：派生客户端与 WebDAV/FUSE 的缓存彼此独立，
-		// 只清当前派生实例会让主上下文在 TTL 内继续返回旧目录/直链。
+		// 管理端写操作后清全部缓存：云 API 缓存（含所有派生客户端）、
+		// WebDAV 路径/目录缓存、FUSE 目录缓存各自独立，缺一层都会在 TTL 内返回旧数据。
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			a.client.InvalidateCaches()
+			cloud189.InvalidateAllClients()
+			webdav.InvalidateCaches()
+			fusemount.InvalidateCaches()
 		}
 	}
 }

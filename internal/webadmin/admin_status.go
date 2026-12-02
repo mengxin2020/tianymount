@@ -1,6 +1,7 @@
 package webadmin
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"net/http"
@@ -42,6 +43,15 @@ func (a *Admin) apiStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// cancelQRFlow 取消进行中的扫码登录并递增代次；调用方需持有 a.mu。
+func (a *Admin) cancelQRFlow() {
+	if a.qrCancel != nil {
+		a.qrCancel()
+		a.qrCancel = nil
+	}
+	a.loginGen++
+}
+
 func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	if a.status == "waiting" && time.Since(a.qrAt) < 4*time.Minute {
@@ -49,6 +59,11 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 		respondOK(w, map[string]interface{}{"msg": "二维码已生成，请直接扫码"})
 		return
 	}
+	// 超过 4 分钟重新获取时，旧 goroutine 可能仍在轮询，先取消它
+	a.cancelQRFlow()
+	ctx, cancel := context.WithCancel(context.Background())
+	a.qrCancel = cancel
+	gen := a.loginGen
 	a.status = "waiting"
 	a.errMsg = ""
 	a.qrPNG = nil
@@ -57,30 +72,42 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 
 	go func() {
-		err := a.client.QRLogin(func(content string) error {
+		err := a.client.QRLoginWithContext(ctx, func(content string) error {
 			png, e := qrcode.Encode(content, qrcode.Medium, 320)
 			if e != nil {
 				return e
 			}
 			a.mu.Lock()
-			a.qrContent = content
-			a.qrPNG = png
-			a.qrAt = time.Now()
+			if a.loginGen == gen {
+				a.qrContent = content
+				a.qrPNG = png
+				a.qrAt = time.Now()
+			}
 			a.mu.Unlock()
+			if e := ctx.Err(); e != nil {
+				return e
+			}
 			return nil
 		}, 4*time.Minute)
 
 		a.mu.Lock()
-		if err != nil {
-			a.status = "error"
-			a.errMsg = err.Error()
-		} else {
-			a.status = "success"
-			a.errMsg = ""
-			a.ResetSpaceClients()
+		// 代次变化说明用户已改用其他登录方式或主动退出，旧结果一律丢弃
+		if a.loginGen == gen {
+			if err != nil {
+				a.status = "error"
+				a.errMsg = err.Error()
+			} else {
+				a.status = "success"
+				a.errMsg = ""
+				a.ResetSpaceClients()
+			}
+			a.qrPNG = nil
 		}
-		a.qrPNG = nil
+		if a.loginGen == gen {
+			a.qrCancel = nil
+		}
 		a.mu.Unlock()
+		cancel()
 	}()
 
 	respondOK(w, map[string]interface{}{"msg": "正在获取二维码"})
@@ -114,6 +141,10 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, errors.New("请填写账号和密码"))
 		return
 	}
+	// 先取消仍在轮询的二维码，再发起密码登录，缩小旧扫码覆盖新账号的窗口
+	a.mu.Lock()
+	a.cancelQRFlow()
+	a.mu.Unlock()
 	if err := a.client.PasswordLogin(req.Username, req.Password, strings.TrimSpace(req.VCode)); err != nil {
 		a.mu.Lock()
 		a.status = "error"
@@ -139,6 +170,9 @@ func (a *Admin) apiLoginToken(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
+	a.mu.Lock()
+	a.cancelQRFlow()
+	a.mu.Unlock()
 	if err := a.client.SetTokens(req.AccessToken, req.RefreshToken); err != nil {
 		a.mu.Lock()
 		a.status = "error"
@@ -156,6 +190,9 @@ func (a *Admin) apiLoginToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) apiLogout(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	a.cancelQRFlow()
+	a.mu.Unlock()
 	if err := a.client.Logout(); err != nil {
 		respondErr(w, http.StatusInternalServerError, err)
 		return
@@ -172,6 +209,10 @@ func (a *Admin) apiLogout(w http.ResponseWriter, r *http.Request) {
 
 func (a *Admin) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	if a.client.IsLoggedIn() {
+		// 已登录时也要取消仍在轮询的二维码，避免旧扫码覆盖当前账号
+		a.mu.Lock()
+		a.cancelQRFlow()
+		a.mu.Unlock()
 		respondOK(w, map[string]interface{}{"msg": "登录状态正常"})
 		return
 	}
@@ -188,6 +229,7 @@ func (a *Admin) apiRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
+	a.cancelQRFlow()
 	a.status = "success"
 	a.errMsg = ""
 	a.mu.Unlock()
@@ -261,6 +303,8 @@ func (a *Admin) apiSpace(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
+	// 家庭 ID 变了必须重置 WebDAV/FUSE 的家庭云上下文，否则仍服务旧家庭的数据
+	a.ResetSpaceClients()
 	// 原根目录（如个人云的 nas）在新空间通常不存在，自动清空以免整个空间无法浏览
 	root, readOnly := a.client.FileSettings()
 	rootCleared := false

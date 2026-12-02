@@ -1,2 +1,21 @@
 #!/bin/bash
+# 升级前备份配置并停止旧进程（start 由 upgrade_callback 负责）
+set -uo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "${SELF_DIR}/_common"
+
+CONF="${TRIM_PKGVAR:-/tmp}/tianyi-mount.json"
+if [ -r "${CONF}" ]; then
+    cp -p "${CONF}" "${CONF}.pre-upgrade" 2>/dev/null || true
+fi
+
+if [ -f "${TY_PID}" ]; then
+    pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
+    if ty_pid_matches "${pid}"; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        c=0; while kill -0 "${pid}" 2>/dev/null && [ ${c} -lt 10 ]; do sleep 1; c=$((c+1)); done
+        kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    rm -f "${TY_PID}"
+fi
 exit 0

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -74,7 +75,13 @@ func tooFrequent(kind string, r *http.Request, status int) bool {
 		r.Method == "MKCOL" || r.Method == "MOVE" || r.Method == "COPY" || r.Method == "PROPPATCH" {
 		return false
 	}
-	key := kind + "|" + r.Method + "|" + r.URL.RequestURI() + "|" + clientIP(r) + "|" + strconv.Itoa(status)
+	// URI 可能极长（探测/攻击），截断后再做 key，避免 dedup map 被唯一长 URI 撑爆；
+	// 同时附加完整 URI 的哈希，避免共享前缀的不同路径被误合并而漏记日志。
+	uri := r.URL.RequestURI()
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(uri))
+	key := kind + "|" + r.Method + "|" + oneLine(uri, 256) + "|" + strconv.FormatUint(h.Sum64(), 16) +
+		"|" + clientIP(r) + "|" + strconv.Itoa(status)
 	dedup.Lock()
 	defer dedup.Unlock()
 	if last, ok := dedup.m[key]; ok && time.Since(last) < dedupWindow {
@@ -211,7 +218,9 @@ func accessLog(kind string, next http.Handler) http.Handler {
 		if status >= 400 {
 			reason = extractError(lw.head)
 		}
-		// 日志里显示解码后的实际文件名，避免满屏 %E5%BD%B1%E8%A7%86 之类的编码
+		// 日志里显示解码后的实际文件名，避免满屏 %E5%BD%B1%E8%A7%86 之类的编码。
+		// %0A 等编码会被 URL 解析还原成真实换行，必须过 oneLine 并限长，
+		// 否则未认证请求也能伪造日志行或撑爆日志文件。
 		shownPath := r.URL.Path
 		if decoded, err := url.PathUnescape(shownPath); err == nil {
 			shownPath = decoded
@@ -223,6 +232,7 @@ func accessLog(kind string, next http.Handler) http.Handler {
 			}
 			shownPath += "?" + q
 		}
+		shownPath = oneLine(shownPath, 512)
 		line := fmt.Sprintf("%s [%s] %s | 来源=%s | %s %s%s 结果=%s HTTP %d | 耗时=%s | 响应=%s",
 			time.Now().Format("2006-01-02 15:04:05"), kind, op, clientIP(r),
 			r.Method, shownPath, paramSuffix(extra), result, status,

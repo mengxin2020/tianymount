@@ -4,6 +4,11 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
 if [ -f "${TY_PID}" ]; then
     pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
-    [ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null || true
+    if ty_pid_matches "${pid}"; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        c=0; while kill -0 "${pid}" 2>/dev/null && [ ${c} -lt 10 ]; do sleep 1; c=$((c+1)); done
+        kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    rm -f "${TY_PID}"
 fi
 exit 0

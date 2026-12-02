@@ -32,17 +32,24 @@ func joinPath(dir, name string) string {
 
 func decodeJSON(r *http.Request, v interface{}) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	limited := &io.LimitedReader{R: r.Body, N: 1 << 20}
+	dec := json.NewDecoder(limited)
 	if err := dec.Decode(v); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		return fmt.Errorf("请求格式错误: %w", err)
 	}
-	// 拒绝尾部多余内容（含超过 1MB 被截断的 body）
+	// 拒绝尾部多余内容；若 1MB 限制已耗尽且原 body 仍有数据，说明请求被截断，一并拒绝
 	var extra interface{}
 	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("请求格式错误: 存在多余内容")
+	}
+	if limited.N == 0 {
+		var one [1]byte
+		if n, _ := r.Body.Read(one[:]); n > 0 {
+			return errors.New("请求格式错误: 请求体超过 1MB")
+		}
 	}
 	return nil
 }

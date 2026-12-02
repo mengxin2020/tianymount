@@ -41,7 +41,7 @@ case "${1:-}" in
     stop)
         if [ -f "${TY_PID}" ]; then
             pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
-            if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            if ty_pid_matches "${pid}"; then
                 kill -TERM "${pid}" >> "${TY_LOG}" 2>&1 || true
                 c=0; while kill -0 "${pid}" 2>/dev/null && [ ${c} -lt 10 ]; do sleep 1; c=$((c+1)); done
                 kill -KILL "${pid}" 2>/dev/null || true

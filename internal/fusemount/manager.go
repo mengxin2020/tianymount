@@ -165,9 +165,22 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 	return nil
 }
 
-// FuseUnmount 卸载
+// FuseUnmount 卸载。
+// 若正在挂载中则短暂等待其结束，避免退出时忽略卸载、遗留失效挂载；
+// 管理端交互仍可快速拿到“正在挂载中”提示（等待上限 5 秒）。
 func (m *Manager) FuseUnmount() error {
-	m.mu.Lock()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		if !m.mounting {
+			break
+		}
+		m.mu.Unlock()
+		if time.Now().After(deadline) {
+			return errors.New("正在挂载中，请稍后再试")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	server := m.server
 	mp := m.mountPoint
 	m.mu.Unlock()
@@ -207,6 +220,10 @@ func (m *Manager) FuseUnmount() error {
 // FuseApplyRoot 根目录变化后按原挂载点重新挂载
 func (m *Manager) FuseApplyRoot() error {
 	m.mu.Lock()
+	if m.mounting {
+		m.mu.Unlock()
+		return errors.New("正在挂载中，请稍后再试")
+	}
 	mp := m.mountPoint
 	allow := m.allowOther
 	m.mu.Unlock()

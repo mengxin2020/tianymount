@@ -226,6 +226,13 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 		c.invalidateListCache()
 		return res, nil
 	} else {
+		// 网络层超时/断连时，服务端可能已提交成功，回退普通上传会重复创建任务。
+		// 这类错误必须向上抛出，由调用方决定是否重试。
+		msg := strings.ToLower(e.Error())
+		if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline") ||
+			strings.Contains(msg, "connection reset") || strings.Contains(msg, "unexpected eof") {
+			return nil, fmt.Errorf("CAS 秒传结果未知，取消回退以避免重复提交: %w", e)
+		}
 		fmt.Fprintf(os.Stderr, "[upload] CAS 秒传未命中，回退普通上传: %s (%v)\n", name, e)
 	}
 
@@ -252,6 +259,7 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 			"fileMd5":      fileMD5,
 			"fileName":     name,
 			"fileSize":     fmt.Sprint(size),
+			"opertype":     opType, // 家庭云也必须传覆盖语义，否则 overwrite 被忽略
 			"resumePolicy": "1",
 		}
 		for attempt := 0; ; attempt++ {
@@ -290,45 +298,52 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 		if err := c.putFileData(create.FileUploadURL, localPath, size, create.UploadFileID); err != nil {
 			return nil, err
 		}
-		// 3) 等待服务端确认数据完整
-		deadline := time.Now().Add(15 * time.Minute)
-		statusURL := APIURL + "/getUploadFileStatus.action"
+		// 3) 等待服务端确认数据完整。
+		// 家庭云状态接口经常 504 或返回非 JSON，不能因其不可用就中断上传：
+		// 数据 PUT 已成功，此时继续提交由服务端校验，完整性由 commit 结果保证。
 		if c.IsFamily() {
-			statusURL = APIURL + "/family/file/getFamilyFileStatus.action"
-		}
-		// 家庭云状态查询接口今晚持续 504，数据 PUT 已完成时直接等待后提交
-		skipStatus := c.IsFamily()
-		for attempt := 0; !skipStatus; attempt++ {
-			var status struct {
-				Size int64 `json:"size"`
-			}
-			statusParams := Params{
-				"uploadFileId": fmt.Sprint(create.UploadFileID),
-				"resumePolicy": "1",
-			}
-			if c.IsFamily() {
-				statusParams["familyId"] = c.familyID()
-			}
-			_, err := c.get(statusURL, statusParams, &status)
-			if err != nil {
-				// 家庭云刚上传完时服务端可能短暂回 504，重试即可
-				if c.IsFamily() && attempt < 10 &&
-					(strings.Contains(err.Error(), "Gateway Timeout") || strings.Contains(err.Error(), "504")) {
-					time.Sleep(2 * time.Second)
-					continue
+			statusURL := APIURL + "/family/file/getFamilyFileStatus.action"
+			deadline := time.Now().Add(2 * time.Minute)
+			confirmed := false
+			for attempt := 0; attempt < 20 && time.Now().Before(deadline); attempt++ {
+				var status struct {
+					Size int64 `json:"size"`
 				}
-				return nil, fmt.Errorf("查询上传状态失败: %w", err)
+				_, e := c.get(statusURL, Params{
+					"uploadFileId": fmt.Sprint(create.UploadFileID),
+					"resumePolicy": "1",
+					"familyId":     c.familyID(),
+				}, &status)
+				if e == nil && status.Size >= size {
+					confirmed = true
+					break
+				}
+				time.Sleep(2 * time.Second)
 			}
-			if status.Size >= size {
-				break
+			if !confirmed {
+				fmt.Fprintf(os.Stderr, "[upload] 家庭云状态确认不可用，继续提交由服务端校验: %s\n", name)
 			}
-			if time.Now().After(deadline) {
-				return nil, fmt.Errorf("上传超时：已上传 %d / %d 字节", status.Size, size)
+		} else {
+			deadline := time.Now().Add(15 * time.Minute)
+			for {
+				var status struct {
+					Size int64 `json:"size"`
+				}
+				_, err := c.get(APIURL+"/getUploadFileStatus.action", Params{
+					"uploadFileId": fmt.Sprint(create.UploadFileID),
+					"resumePolicy": "1",
+				}, &status)
+				if err != nil {
+					return nil, fmt.Errorf("查询上传状态失败: %w", err)
+				}
+				if status.Size >= size {
+					break
+				}
+				if time.Now().After(deadline) {
+					return nil, fmt.Errorf("上传超时：已上传 %d / %d 字节", status.Size, size)
+				}
+				time.Sleep(500 * time.Millisecond)
 			}
-			time.Sleep(500 * time.Millisecond)
-		}
-		if skipStatus {
-			time.Sleep(5 * time.Second)
 		}
 	}
 
@@ -409,6 +424,8 @@ func (c *Client) commitUpload(commitURL string, uploadFileID int64, opType strin
 				r.SetHeader("ResumePolicy", "1")
 				r.SetHeader("UploadFileId", fmt.Sprint(uploadFileID))
 				r.SetHeader("FamilyId", c.familyID())
+				r.SetHeader("OperationType", opType)
+				r.SetHeader("opertype", opType)
 			})
 		if err != nil {
 			return nil, fmt.Errorf("提交上传失败: %w", err)

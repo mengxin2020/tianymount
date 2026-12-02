@@ -1,6 +1,7 @@
 package cloud189
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"net/http"
@@ -276,6 +277,35 @@ func TestFileDigestsSinglePass(t *testing.T) {
 	final := md5.Sum([]byte(joined))
 	if want := strings.ToUpper(hex.EncodeToString(final[:])); sliceMD5 != want {
 		t.Fatalf("sliceMD5 = %s, want %s", sliceMD5, want)
+	}
+}
+
+func TestLoginEpochInvalidatesStaleLogin(t *testing.T) {
+	t.Setenv("TIANYI_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	c, err := New(&Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := c.newLoginEpoch()
+	if !c.validLoginEpoch(e1) {
+		t.Fatal("current epoch should be valid")
+	}
+	c.newLoginEpoch()
+	if c.validLoginEpoch(e1) {
+		t.Fatal("stale epoch must be invalidated by a new login")
+	}
+}
+
+func TestQRLoginWithCanceledContext(t *testing.T) {
+	t.Setenv("TIANYI_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	c, err := New(&Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.QRLoginWithContext(ctx, nil, time.Second); err != context.Canceled {
+		t.Fatalf("QRLoginWithContext err = %v, want context.Canceled", err)
 	}
 }
 

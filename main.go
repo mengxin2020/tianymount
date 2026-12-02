@@ -223,6 +223,7 @@ func webdavCmd(args []string) {
 		fsys.SetBase(initRoot)
 	}
 	fsys.SetReadOnly(initReadOnly)
+	var rootMu sync.Mutex
 	lastRoot := initRoot
 	adminSrv := webadmin.New(c, version)
 	if p := os.Getenv("TIANYI_LOG"); p != "" {
@@ -230,6 +231,15 @@ func webdavCmd(args []string) {
 	}
 	fuseCtl := newFuseController(c)
 	adminSrv.SetFuse(fuseCtl)
+	adminSrv.SetSpaceChangeHook(func(familyID string) {
+		fsys.ResetFamily()
+		familyMu.Lock()
+		familyClient = nil
+		familyMu.Unlock()
+		if mf, ok := fuseCtl.(interface{ ResetFamily() }); ok {
+			mf.ResetFamily()
+		}
+	})
 	adminSrv.SetFamilyChangeHook(func(enabled bool) {
 		fsys.SetFamilyEnabled(enabled)
 		familyMu.Lock()
@@ -243,17 +253,31 @@ func webdavCmd(args []string) {
 		fsys.SetBase(root)
 		fsys.SetReadOnly(readOnly)
 		// 只有根目录变化才需要重新挂载；只读开关实时生效
-		if root != lastRoot {
+		rootMu.Lock()
+		changed := root != lastRoot
+		if changed {
 			lastRoot = root
+		}
+		rootMu.Unlock()
+		if changed {
 			if err := fuseCtl.FuseApplyRoot(); err != nil {
 				fmt.Fprintln(os.Stderr, "FUSE 重新挂载失败:", err)
 			}
 		}
 	})
-	// 按配置自动挂载
+	// 按配置自动挂载；使用可取消 context，退出时不再启动后台挂载
+	mountCtx, mountCancel := context.WithCancel(context.Background())
+	defer mountCancel()
 	if mp, allowOther, auto := c.FuseSettings(); auto && mp != "" {
 		go func() {
-			time.Sleep(1500 * time.Millisecond)
+			select {
+			case <-mountCtx.Done():
+				return
+			case <-time.After(1500 * time.Millisecond):
+			}
+			if mountCtx.Err() != nil {
+				return
+			}
 			if err := fuseCtl.FuseMount(mp, allowOther); err != nil {
 				fmt.Fprintln(os.Stderr, "FUSE 自动挂载失败:", err)
 			} else {
@@ -304,10 +328,17 @@ func webdavCmd(args []string) {
 			fmt.Fprintln(os.Stderr, "服务错误:", err)
 		}
 	}
-	shutdownCtx, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel2()
-	_ = adminHTTP.Shutdown(shutdownCtx)
-	_ = davHTTP.Shutdown(shutdownCtx)
+	// 先停掉后台挂载，再卸载 FUSE，避免退出后遗留失效挂载点
+	mountCancel()
+	_ = fuseCtl.FuseUnmount()
+	_ = fuseCtl.FuseUnmountFor("family")
+	// 两个服务各自独立超时，避免管理端耗尽超时后直接切断在途的 WebDAV 上传/下载
+	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelAdmin()
+	_ = adminHTTP.Shutdown(adminCtx)
+	davCtx, cancelDAV := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelDAV()
+	_ = davHTTP.Shutdown(davCtx)
 }
 
 func lsCmd(args []string) {

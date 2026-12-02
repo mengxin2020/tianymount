@@ -26,10 +26,19 @@ ty_fail() {
     exit 1
 }
 
+# PID 复用检查：只有 cmdline 确实是本应用二进制时才认为匹配，避免误杀无关进程
+ty_pid_matches() {
+    pid="$1"
+    [ -n "${pid}" ] || return 1
+    kill -0 "${pid}" 2>/dev/null || return 1
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q 'tianyi-mount-linux'
+}
+
 ty_status() {
     if [ -f "${TY_PID}" ]; then
         pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"
-        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then return 0; else rm -f "${TY_PID}"; fi
+        if ty_pid_matches "${pid}"; then return 0; else rm -f "${TY_PID}"; fi
     fi
     return 1
 }

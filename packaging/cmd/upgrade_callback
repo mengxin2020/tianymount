@@ -1,2 +1,5 @@
 #!/bin/bash
-exit 0
+# 升级完成后启动新版本（复用 main start，保证与安装流程一致）
+set -uo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec bash "${SELF_DIR}/main" start

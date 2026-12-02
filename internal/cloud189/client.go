@@ -1,6 +1,7 @@
 package cloud189
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +36,24 @@ type Client struct {
 	// ListCache parentID→目录列表缓存（WebDAV/FUSE 共享，避免重复分页拉取）
 	listCache map[string]listCacheEntry
 	cacheMu   sync.RWMutex
+
+	// loginEpoch 防止旧的登录流程在换账号后写回 token
+	loginEpoch uint64
+}
+
+// newLoginEpoch 开启一次新的登录流程，返回当前代次
+func (c *Client) newLoginEpoch() uint64 {
+	c.mu.Lock()
+	c.loginEpoch++
+	e := c.loginEpoch
+	c.mu.Unlock()
+	return e
+}
+
+func (c *Client) validLoginEpoch(e uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return e == c.loginEpoch
 }
 
 type downloadLink struct {
@@ -89,7 +109,12 @@ func New(cfg *Config) (*Client, error) {
 	}
 	if cfg.UserFinger == "" {
 		cfg.UserFinger = fmt.Sprint(time.Now().UnixNano() % 10000000000)
-		if err := cfg.Save(); err != nil {
+		// 首次保存设备指纹时不能把命令行明文密码落盘：登录失败路径不会清理它。
+		pendingPassword := cfg.Password
+		cfg.Password = ""
+		err := cfg.Save()
+		cfg.Password = pendingPassword
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "[cloud189] 保存设备指纹失败:", err)
 		}
 	}
@@ -110,6 +135,9 @@ func New(cfg *Config) (*Client, error) {
 		downloadCache: make(map[string]downloadLink),
 		listCache:     make(map[string]listCacheEntry),
 	}
+	// 必须在任何可能提前 return 的 token 刷新之前注册，
+	// 否则缓存统一失效会漏掉该客户端。
+	registerClient(c)
 	if cfg.AccessToken != "" {
 		c.token = &TokenInfo{AccessToken: cfg.AccessToken, RefreshToken: cfg.RefreshToken}
 		if err := c.RefreshSession(); err != nil {
@@ -172,6 +200,7 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 	}
 	cc.token = c.token // 共享 token 指针：任一方刷新 session，另一方立即生效
 	c.mu.Unlock()
+	registerClient(cc)
 	return cc
 }
 
@@ -321,6 +350,38 @@ func (c *Client) clearCaches() {
 // 管理端的派生客户端各有独立缓存，只清派生实例会留下主 WebDAV/FUSE 上下文的旧数据。
 func (c *Client) InvalidateCaches() { c.clearCaches() }
 
+// allClients 记录进程内所有 Client（含 ForSpace 派生的实例），
+// 用于在写操作后统一清理全部缓存，避免漏掉派生客户端。
+var allClients = struct {
+	sync.Mutex
+	m map[*Client]struct{}
+}{m: make(map[*Client]struct{})}
+
+func registerClient(c *Client) {
+	allClients.Lock()
+	allClients.m[c] = struct{}{}
+	allClients.Unlock()
+	// 派生客户端频繁创建（每次登录/换空间），用 finalizer 注销，避免注册表只增不减
+	runtime.SetFinalizer(c, func(c *Client) {
+		allClients.Lock()
+		delete(allClients.m, c)
+		allClients.Unlock()
+	})
+}
+
+// InvalidateAllClients 清理所有已知客户端的云 API 缓存。
+func InvalidateAllClients() {
+	allClients.Lock()
+	list := make([]*Client, 0, len(allClients.m))
+	for c := range allClients.m {
+		list = append(list, c)
+	}
+	allClients.Unlock()
+	for _, c := range list {
+		c.clearCaches()
+	}
+}
+
 func (c *Client) IsLoggedIn() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -356,6 +417,7 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 	if accessToken == "" && refreshToken == "" {
 		return errors.New("请填写 accessToken 或 refreshToken")
 	}
+	c.newLoginEpoch() // Token 导入也是一次登录，旧的扫码结果必须作废
 	c.applyToken(TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken})
 	c.mu.Lock()
 	c.cfg.AccessToken, c.cfg.RefreshToken = accessToken, refreshToken
@@ -706,10 +768,7 @@ func (c *Client) requestWithRetry(rawURL, method string, params Params, result i
 		// 重试前清零结果对象：首次响应可能在报错前已部分反序列化，
 		// json.Unmarshal 不会清除旧字段，重试成功时会残留脏数据。
 		if retries > 0 {
-			v := reflect.ValueOf(result)
-			if v.Kind() == reflect.Ptr && !v.IsNil() {
-				v.Elem().Set(reflect.Zero(v.Elem().Type()))
-			}
+			zeroResult(result)
 		}
 		req.SetResult(result)
 	}
@@ -737,9 +796,19 @@ func (c *Client) get(rawURL string, params Params, result interface{}) ([]byte, 
 	return c.request(rawURL, http.MethodGet, params, result, nil)
 }
 
+// zeroResult 在会话重试前清零结果对象，避免首次响应部分反序列化后残留脏字段
+func zeroResult(result interface{}) {
+	if result == nil {
+		return
+	}
+	v := reflect.ValueOf(result)
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v.Elem().Set(reflect.Zero(v.Elem().Type()))
+	}
+}
+
 // getEncrypted 按 OpenList 189pc 的方式请求：参数 AES-ECB 加密成 params 查询串，
-// 并把加密串纳入签名。upload.cloud.189.cn 的 CAS 秒传接口要求这种方式，
-// 明文 query + 签名会返回 signature check false。
+// 并把加密串纳入签名。upload.cloud.189.cn 的 CAS 秒传接口要求这种方式。
 func (c *Client) getEncrypted(rawURL string, params Params, result interface{}) ([]byte, error) {
 	return c.getEncryptedWithRetry(rawURL, params, result, 0)
 }
@@ -793,6 +862,7 @@ func (c *Client) getEncryptedWithRetry(rawURL string, params Params, result inte
 		if err := c.RefreshSession(); err != nil {
 			return nil, err
 		}
+		zeroResult(result)
 		return c.getEncryptedWithRetry(rawURL, params, result, retries+1)
 	}
 	if erron.HasError() {
@@ -813,7 +883,8 @@ func (c *Client) postForm(rawURL string, form map[string]string, result interfac
 }
 
 // getRedirectURL 换取最终 session（扫码/密码登录成功后的 redirectUrl）
-func (c *Client) getSessionByRedirectURL(redirectURL string) error {
+// epoch 用于确保响应返回时登录流程仍是最新的一次，避免旧扫码覆盖新账号。
+func (c *Client) getSessionByRedirectURL(redirectURL string, epoch uint64) error {
 	var token TokenInfo
 	var erron RespErr
 	_, err := c.client.R().
@@ -832,6 +903,9 @@ func (c *Client) getSessionByRedirectURL(redirectURL string) error {
 	if token.ResCode != 0 {
 		return errors.New(token.ResMessage)
 	}
+	if !c.validLoginEpoch(epoch) {
+		return errors.New("登录已被其他方式取代，忽略旧的登录结果")
+	}
 	c.applyToken(token)
 	c.saveTokens()
 	return c.RefreshSession()
@@ -840,16 +914,15 @@ func (c *Client) getSessionByRedirectURL(redirectURL string) error {
 // ---- 初始化登录参数 ----
 
 func (c *Client) initBaseParams() (*BaseLoginParam, error) {
-	jar, _ := cookiejar.New(nil)
+	// 不替换共享 client 的 CookieJar：ForSpace 派生的客户端共用同一个 resty client，
+	// 在请求进行中替换 http.Client.Jar 会构成数据竞争。直接在已有 jar 上补 DEVICEID cookie。
 	cfg := c.Config()
 	if cfg.DeviceID != "" {
-		u, _ := url.Parse(AuthURL)
-		jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
+		if jar := c.client.GetClient().Jar; jar != nil {
+			u, _ := url.Parse(AuthURL)
+			jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
+		}
 	}
-	// 只替换 resty 的 jar（登录请求用）。stream 的 jar 在 New 时绑定且不再改动：
-	// 下载直链与上传地址使用签名头，不依赖登录 cookie；运行时改 http.Client.Jar
-	// 会与并发的上传/下载构成数据竞争。
-	c.client.SetCookieJar(jar)
 
 	res, err := c.client.R().
 		SetQueryParams(map[string]string{
@@ -903,6 +976,17 @@ func (c *Client) loginHeaders(p BaseLoginParam) map[string]string {
 
 // QRLogin 扫码登录，onQRCode 回调用于展示二维码内容
 func (c *Client) QRLogin(onQRCode func(qrContent string) error, timeout time.Duration) error {
+	return c.QRLoginWithContext(context.Background(), onQRCode, timeout)
+}
+
+// QRLoginWithContext 支持取消的扫码登录。
+// 管理端在改用密码/Token 登录或退出时会取消仍在轮询的二维码流程，
+// 避免旧二维码被扫描后覆盖新账号。
+func (c *Client) QRLoginWithContext(ctx context.Context, onQRCode func(qrContent string) error, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	epoch := c.newLoginEpoch()
 	param, err := c.initBaseParams()
 	if err != nil {
 		return err
@@ -934,6 +1018,9 @@ func (c *Client) QRLogin(onQRCode func(qrContent string) error, timeout time.Dur
 	deadline := time.Now().Add(timeout)
 	last := -106
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		state, err := c.checkQRCodeState(param, qr)
 		if err != nil {
 			return err
@@ -941,11 +1028,14 @@ func (c *Client) QRLogin(onQRCode func(qrContent string) error, timeout time.Dur
 		last = state.Status
 		switch state.Status {
 		case 0:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			c.mu.Lock()
 			c.cfg.LoginType = "qrcode"
 			_ = c.cfg.Save()
 			c.mu.Unlock()
-			return c.getSessionByRedirectURL(state.RedirectURL)
+			return c.getSessionByRedirectURL(state.RedirectURL, epoch)
 		case -106, -11002: // 等待扫描 / 等待确认
 		case -134:
 			return errors.New("QR login requires a secondary password check; use password login instead")
@@ -957,7 +1047,11 @@ func (c *Client) QRLogin(onQRCode func(qrContent string) error, timeout time.Dur
 		if time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(3 * time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
 	}
 	return fmt.Errorf("QR login timed out (last status %d)", last)
 }
@@ -1016,6 +1110,7 @@ func (c *Client) checkQRCodeState(param *BaseLoginParam, qr qrParam) (*qrState, 
 
 // PasswordLogin 账号密码登录
 func (c *Client) PasswordLogin(username, password, vcode string) error {
+	epoch := c.newLoginEpoch()
 	param, err := c.initBaseParams()
 	if err != nil {
 		return err
@@ -1071,7 +1166,7 @@ func (c *Client) PasswordLogin(username, password, vcode string) error {
 	c.cfg.Password = ""
 	_ = c.cfg.Save()
 	c.mu.Unlock()
-	return c.getSessionByRedirectURL(loginResp.ToUrl)
+	return c.getSessionByRedirectURL(loginResp.ToUrl, epoch)
 }
 
 // ensureLogin 若未登录则根据配置触发登录

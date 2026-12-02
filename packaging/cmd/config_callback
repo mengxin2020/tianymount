@@ -5,12 +5,22 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
 CONF="${TRIM_PKGETC:-/tmp}/webdav.conf"
 mkdir -p "$(dirname "${CONF}")" 2>/dev/null || true
+# 重新保存配置时若向导未携带管理密码，原样保留旧的转义行，避免静默清空或二次转义
+OLD_ADMIN_LINE=""
+if [ -r "${CONF}" ]; then
+    OLD_ADMIN_LINE="$(grep '^ADMIN_PASS=' "${CONF}" | head -n1)"
+fi
 {
     # %q 对单引号、反斜杠、换行等做 shell 安全转义，避免配置值被 source 时执行
     printf "WEBDAV_USER=%q\n" "${wizard_webdav_user:-}"
     printf "WEBDAV_PASS=%q\n" "${wizard_webdav_pass:-}"
-    # 与 install_callback 保持一致的字段，避免重新保存配置后管理密码丢失
-    printf "ADMIN_PASS=%q\n" "${wizard_admin_pass:-}"
+    if [ -n "${wizard_admin_pass:-}" ]; then
+        printf "ADMIN_PASS=%q\n" "${wizard_admin_pass}"
+    elif [ -n "${OLD_ADMIN_LINE}" ]; then
+        printf '%s\n' "${OLD_ADMIN_LINE}"
+    else
+        printf "ADMIN_PASS=%q\n" ""
+    fi
 } > "${CONF}"
 chmod 600 "${CONF}" 2>/dev/null || true
 exit 0

@@ -293,13 +293,13 @@ func safeDownloadRedirect(req *http.Request, via []*http.Request) error {
 
 // openDownload 请求直链并跟随一次 302，返回响应体、状态码
 func (c *Client) openDownload(u string, offset int64) (io.ReadCloser, int, error) {
-	// 首段直链来自云端 API，也要做同样的地址检查，避免被劫持后借下载通道探测内网
+	// 首段直链来自云端 API：只校验协议，不过滤内网 IP。
+	// 局域网加速场景可能返回 192.168.x.x 直链，若在这里拒绝会导致下载永久失败
+	// （DownloadFrom 只在 404 时重试，不覆盖这里的错误）。
+	// 内网防护保留在第二段显式 302 上。
 	firstURL, e := url.Parse(u)
-	if e != nil || (firstURL.Scheme != "http" && firstURL.Scheme != "https") {
+	if e != nil || (firstURL.Scheme != "http" && firstURL.Scheme != "https") || firstURL.Host == "" {
 		return nil, 0, errors.New("invalid download url")
-	}
-	if e := safeDownloadRedirect(&http.Request{URL: firstURL}, nil); e != nil {
-		return nil, 0, e
 	}
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {

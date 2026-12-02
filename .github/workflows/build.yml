@@ -36,6 +36,9 @@ jobs:
       - name: Packaging script syntax check
         run: python3 -m py_compile scripts/build-fpk.py
 
+      - name: Lifecycle script syntax check
+        run: bash -n packaging/cmd/* scripts/build.sh
+
       - name: Build x86 and ARM64 FPK
         run: bash scripts/build.sh
 

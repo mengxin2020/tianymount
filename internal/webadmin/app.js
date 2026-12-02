@@ -16,7 +16,8 @@
     fileRoot: '',
     fileReadOnly: false,
     fuseDefault: '',
-    quotaAt: 0
+    quotaAt: 0,
+    pendingSettings: false // 设置提交中：此时跳过轮询状态覆盖，避免 UI 回退
   };
 
   function $(s, root) { return (root || document).querySelector(s); }
@@ -120,12 +121,14 @@
 
   function applyStatus(d) {
     state.status = d;
-    state.familyEnabled = !!d.family_enabled;
-    applyFamilyVisibility();
+    if (!state.pendingSettings) {
+      state.familyEnabled = !!d.family_enabled;
+      applyFamilyVisibility();
+      state.fileReadOnly = !!d.file_root_read_only;
+      applyReadOnlyState();
+    }
     state.loggedIn = !!d.logged_in;
     state.fileRoot = String(d.file_root || '').replace(/^\/+|\/+$/g, '');
-    state.fileReadOnly = !!d.file_root_read_only;
-    applyReadOnlyState();
     $('#loginCard').hidden = state.loggedIn;
     $('#accountCard').hidden = !state.loggedIn;
 
@@ -284,6 +287,7 @@
     var box = this;
     var enabled = box.checked;
     box.disabled = true;
+    state.pendingSettings = true;
     post('/_admin/api/settings', { scope: 'family', family_enabled: enabled }).then(function () {
       state.familyEnabled = enabled;
       state.quotaAt = 0;
@@ -293,7 +297,7 @@
     }).catch(function (e) {
       box.checked = !enabled;
       toast(e.message, true);
-    }).then(function () { box.disabled = false; });
+    }).then(function () { box.disabled = false; state.pendingSettings = false; });
   });
 
   $('#btnLogout').addEventListener('click', function () {
@@ -362,6 +366,7 @@
       ev.preventDefault();
       var btn = this.querySelector('button[type=submit]');
       btn.disabled = true;
+      state.pendingSettings = true;
       var val = (rootInput.value || '').trim().replace(/^\/+|\/+$/g, '');
       post('/_admin/api/settings', {
         scope: 'paths',
@@ -378,7 +383,7 @@
         if (state.tab === 'files') { self.path = state.fileRoot; self.load(); }
         loadSettings();
       }).catch(function (e) { toast(e.message, true); })
-        .then(function () { btn.disabled = false; });
+        .then(function () { btn.disabled = false; state.pendingSettings = false; });
     });
 
     this.checkAll.addEventListener('change', function () {
@@ -691,6 +696,7 @@
   function toggleReadOnly() {
     var want = !state.fileReadOnly;
     $$('[data-act="toggleRO"]').forEach(function (b) { b.disabled = true; });
+    state.pendingSettings = true;
     post('/_admin/api/settings', {
       scope: 'paths',
       file_root: state.fileRoot,
@@ -703,6 +709,7 @@
     }).catch(function (e) { toast(e.message, true); })
       .then(function () {
         $$('[data-act="toggleRO"]').forEach(function (b) { b.disabled = false; });
+        state.pendingSettings = false;
       });
   }
 

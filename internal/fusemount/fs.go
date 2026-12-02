@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,7 +84,11 @@ type cacheKey struct {
 type cacheEntry struct {
 	objs []cloud189.Object
 	at   time.Time
+	gen  uint64
 }
+
+// dirCacheGen 在失效时递增，避免网络请求期间回填写前数据
+var dirCacheGen uint64
 
 const dirCacheTTL = 30 * time.Second
 
@@ -96,8 +101,9 @@ var dirCacheLocks sync.Map // singleflight：并发 miss 只打一次 API
 
 func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 	k := cacheKey{client: c, id: id}
+	curGen := atomic.LoadUint64(&dirCacheGen)
 	dirCache.Lock()
-	if e, ok := dirCache.m[k]; ok && time.Since(e.at) < dirCacheTTL {
+	if e, ok := dirCache.m[k]; ok && e.gen == curGen && time.Since(e.at) < dirCacheTTL {
 		objs := e.objs
 		dirCache.Unlock()
 		return objs, nil
@@ -109,7 +115,7 @@ func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 	lock.Lock()
 	defer lock.Unlock()
 	dirCache.Lock()
-	if e, ok := dirCache.m[k]; ok && time.Since(e.at) < dirCacheTTL {
+	if e, ok := dirCache.m[k]; ok && e.gen == atomic.LoadUint64(&dirCacheGen) && time.Since(e.at) < dirCacheTTL {
 		objs := e.objs
 		dirCache.Unlock()
 		return objs, nil
@@ -121,12 +127,24 @@ func cachedList(c *cloud189.Client, id string) ([]cloud189.Object, error) {
 		return nil, err
 	}
 	dirCache.Lock()
-	dirCache.m[k] = cacheEntry{objs: objs, at: time.Now()}
+	// 失效后生成的旧结果不回填
+	if atomic.LoadUint64(&dirCacheGen) == curGen {
+		dirCache.m[k] = cacheEntry{objs: objs, at: time.Now(), gen: curGen}
+	}
 	dirCache.Unlock()
 	return objs, nil
 }
 
+// InvalidateCaches 清空本包全部目录列表缓存，供管理端写操作后调用
+func InvalidateCaches() {
+	atomic.AddUint64(&dirCacheGen, 1)
+	dirCache.Lock()
+	dirCache.m = make(map[cacheKey]cacheEntry)
+	dirCache.Unlock()
+}
+
 func invalidateDirCache(c *cloud189.Client, ids ...string) {
+	atomic.AddUint64(&dirCacheGen, 1)
 	dirCache.Lock()
 	if len(ids) == 0 {
 		for k := range dirCache.m {
@@ -311,15 +329,19 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 			ino: inoOf(obj.GetID()),
 		}
 		inode := n.GetChild(name)
+		entryIno := child.ino
 		if inode != nil {
 			if old, ok := inode.Operations().(*node); ok {
 				old.setMeta(child.id, child.size, child.isDir, child.mtime, child.path)
+				// DirEntry.Ino 必须与该 inode 已固定的 ino 一致，否则内核会
+				// 把同一文件当成两个 inode（ls -li 与 stat 不一致）。
+				entryIno = old.ino
 			}
 		} else {
 			inode = n.NewInode(ctx, child, fs.StableAttr{Mode: child.mode(), Ino: child.ino})
 		}
 		_ = n.AddChild(name, inode, true)
-		entries = append(entries, fuse.DirEntry{Name: name, Mode: mode, Ino: inoOf(obj.GetID())})
+		entries = append(entries, fuse.DirEntry{Name: name, Mode: mode, Ino: entryIno})
 	}
 	for name := range n.Children() {
 		if !seen[name] {

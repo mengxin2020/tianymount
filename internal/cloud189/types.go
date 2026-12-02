@@ -47,7 +47,7 @@ type Config struct {
 	// WebDAV 服务凭据（可在网页端修改，用户名留空表示不校验）
 	WebDAVUser string `json:"webdav_user,omitempty"`
 	WebDAVPass string `json:"webdav_pass,omitempty"`
-	// AdminPass 管理页面访问密码（留空表示不校验）
+	// AdminPass 管理页面访问密码（不允许为空；启动时自动生成）
 	AdminPass string `json:"admin_pass,omitempty"`
 
 	// WebDAV 服务开关（默认启用；true 表示关闭）
