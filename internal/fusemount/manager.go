@@ -116,7 +116,8 @@ func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 		AttrTimeout:  &ttl,
 		EntryTimeout: &ttl,
 		MountOptions: fuse.MountOptions{
-			AllowOther: allowOther,
+			// 飞牛文件管理器以普通用户访问挂载点，必须允许其他用户，否则显示“权限不足”。
+			AllowOther: true,
 			FsName:     "tianyi-mount",
 			Name:       "tianyi-mount",
 		},
@@ -133,7 +134,7 @@ func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 	m.server = server
 	m.mountPoint = mp
 	m.since = time.Now()
-	m.allowOther = allowOther
+	m.allowOther = true
 	m.lastErr = ""
 	m.mu.Unlock()
 

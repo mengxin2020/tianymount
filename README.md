@@ -63,6 +63,8 @@
 ./tianyi-mount-linux-arm64 version
 ```
 
+FUSE 挂载默认开启 `allow_other`，并放开目录/文件权限，以便飞牛文件管理器以普通用户身份读写。
+
 ## 环境变量
 
 | 变量 | 说明 | 默认值 |

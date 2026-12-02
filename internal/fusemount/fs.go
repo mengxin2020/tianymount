@@ -121,10 +121,11 @@ func (n *node) fillAttr(a *fuse.Attr) {
 func (n *node) attr(out *fuse.AttrOut) { n.fillAttr(&out.Attr) }
 
 func (n *node) mode() uint32 {
+	// 挂载允许其他用户访问，目录/文件权限需同步放开，否则飞牛文件管理器只能读不能写。
 	if n.isDir {
-		return fuse.S_IFDIR | 0755
+		return fuse.S_IFDIR | 0777
 	}
-	return fuse.S_IFREG | 0644
+	return fuse.S_IFREG | 0666
 }
 
 func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
