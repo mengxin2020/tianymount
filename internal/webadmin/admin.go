@@ -36,7 +36,7 @@ var loginHTML []byte
 var faviconPNG []byte
 
 const adminCookieName = "tm_admin"
-const adminCookieTTL = 7 * 24 * time.Hour
+const adminCookieTTL = 30 * 24 * time.Hour
 
 // Admin 网页管理台：扫码/密码登录、文件管理、WebDAV 设置、日志
 type Admin struct {
@@ -198,6 +198,7 @@ func (a *Admin) setAuthCookie(w http.ResponseWriter, r *http.Request, pass strin
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Now().Add(adminCookieTTL),
 		MaxAge:   int(adminCookieTTL.Seconds()),
 		Secure:   r.TLS != nil,
 	})
