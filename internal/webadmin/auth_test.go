@@ -122,3 +122,35 @@ func TestAdminRejectsMissingCSRFFromCrossOrigin(t *testing.T) {
 		t.Fatalf("cross-origin status = %d, want 403", rec.Code)
 	}
 }
+
+func TestAdminAllowsLocalReverseProxyOrigin(t *testing.T) {
+	// 飞牛 App 在本机反向代理管理页：请求来自 loopback，
+	// Host 被改写、Origin 是代理入口域名，应允许（仍要求 X-Requested-With）。
+	a := newTestAdmin(t, "strong-pass")
+	body, _ := json.Marshal(map[string]string{"password": "strong-pass"})
+	req := httptest.NewRequest(http.MethodPost, "http://tianymount-main.mengxin20.fnos.net/_admin/api/auth", bytes.NewReader(body))
+	req.Header.Set("X-Requested-With", "tianyi-admin")
+	req.Header.Set("Origin", "https://office.app.5ddd.com:35421")
+	req.Header.Set("Referer", "https://office.app.5ddd.com:35421/_admin")
+	req.RemoteAddr = "[::1]:37566"
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local reverse proxy status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminRejectsRemoteCrossOriginEvenWithHeader(t *testing.T) {
+	// 非本机请求即使带了 X-Requested-With，跨域 Origin 仍须拒绝
+	a := newTestAdmin(t, "strong-pass")
+	body, _ := json.Marshal(map[string]string{"password": "strong-pass"})
+	req := httptest.NewRequest(http.MethodPost, "http://nas:8055/_admin/api/auth", bytes.NewReader(body))
+	req.Header.Set("X-Requested-With", "tianyi-admin")
+	req.Header.Set("Origin", "https://evil.example")
+	req.RemoteAddr = "203.0.113.9:12345"
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("remote cross-origin status = %d, want 403", rec.Code)
+	}
+}

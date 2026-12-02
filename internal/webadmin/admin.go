@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -215,13 +216,35 @@ func checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 		respondErr(w, http.StatusForbidden, errors.New("缺少 X-Requested-With 请求头"))
 		return false
 	}
+	// 飞牛 App 在 NAS 本机反向代理管理页：请求来自 loopback，但 Host 被改写，
+	// 浏览器 Origin/Referer 是代理入口域名，与 r.Host 不一致。
+	// 外部跨站攻击不可能让请求从服务器本机发出，因此仅对 loopback 放宽 Host 匹配，
+	// 同时仍要求 X-Requested-With 自定义头（跨站表单/脚本无法设置）。
+	remoteIsLocal := false
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			remoteIsLocal = true
+		}
+	}
 	for _, header := range []string{"Origin", "Referer"} {
 		value := r.Header.Get(header)
 		if value == "" {
 			continue
 		}
 		u, err := url.Parse(value)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil {
+			respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
+			return false
+		}
+		if remoteIsLocal {
+			// 本机代理：只要求来源确实是 http(s) URL，不校验 Host 是否一致
+			if u.Scheme != "http" && u.Scheme != "https" {
+				respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
+				return false
+			}
+			continue
+		}
+		if !strings.EqualFold(u.Host, r.Host) {
 			respondErr(w, http.StatusForbidden, errors.New("跨站请求被拒绝"))
 			return false
 		}
