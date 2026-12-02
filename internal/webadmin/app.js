@@ -561,14 +561,18 @@
   Panel.prototype.loadFuse = function () {
     var self = this;
     api('/_admin/api/fuse?space=' + encodeURIComponent(this.space)).then(function (d) {
+      var mounted = !!d.mounted;
       var pill = self.E('fusePill');
       if (pill) {
-        var mounted = !!d.mounted;
         pill.textContent = mounted ? '已挂载' : (d.supported === false ? '不支持' : '未挂载');
         pill.className = 'pill' + (mounted ? ' ok' : '');
         var chip = pill.closest('.qb-chip');
         if (chip) chip.classList.toggle('on', mounted);
       }
+      var mountBtn = self.el.querySelector('[data-act="domount"]');
+      var unmountBtn = self.el.querySelector('[data-act="dounmount"]');
+      if (mountBtn) mountBtn.disabled = mounted;
+      if (unmountBtn) unmountBtn.disabled = !mounted;
       if (d.mountpoint) self.E('mp').value = d.mountpoint;
       self.E('mountHint').textContent = d.error || (d.mounted ? ('挂载于 ' + (d.mountpoint || '—')) : '本空间可单独挂载到一个本地目录');
     }).catch(function (e) { self.E('mountHint').textContent = e.message; });
