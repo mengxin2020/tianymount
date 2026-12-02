@@ -77,6 +77,7 @@ func (a *Admin) apiLoginQR(w http.ResponseWriter, r *http.Request) {
 		} else {
 			a.status = "success"
 			a.errMsg = ""
+			a.ResetSpaceClients()
 		}
 		a.qrPNG = nil
 		a.mu.Unlock()
@@ -125,6 +126,7 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 	a.status = "success"
 	a.errMsg = ""
 	a.mu.Unlock()
+	a.ResetSpaceClients()
 	respondOK(w, map[string]interface{}{"msg": "登录成功"})
 }
 
@@ -149,6 +151,7 @@ func (a *Admin) apiLoginToken(w http.ResponseWriter, r *http.Request) {
 	a.status = "success"
 	a.errMsg = ""
 	a.mu.Unlock()
+	a.ResetSpaceClients()
 	respondOK(w, map[string]interface{}{"msg": "Token 导入成功"})
 }
 
@@ -163,6 +166,7 @@ func (a *Admin) apiLogout(w http.ResponseWriter, r *http.Request) {
 	a.qrPNG = nil
 	a.qrContent = ""
 	a.mu.Unlock()
+	a.ResetSpaceClients()
 	respondOK(w, map[string]interface{}{"msg": "已退出登录"})
 }
 

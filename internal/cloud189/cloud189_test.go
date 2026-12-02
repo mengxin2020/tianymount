@@ -191,3 +191,18 @@ func TestCASSliceMD5SingleSlice(t *testing.T) {
 		t.Fatalf("sliceMD5 = %s, want %s", sliceMD5, fileMD5)
 	}
 }
+
+func TestApplyTokenKeepsDerivedClientInSync(t *testing.T) {
+	base := &Client{
+		cfg:           &Config{},
+		token:         &TokenInfo{AccessToken: "old"},
+		pathCache:     map[string]string{},
+		downloadCache: map[string]downloadLink{},
+		listCache:     map[string]listCacheEntry{},
+	}
+	derived := base.ForSpace("personal", "")
+	base.applyToken(TokenInfo{AccessToken: "new", SessionKey: "sk"})
+	if derived.getTokenInfo().AccessToken != "new" || derived.getTokenInfo().SessionKey != "sk" {
+		t.Fatalf("derived token not refreshed: %+v", derived.getTokenInfo())
+	}
+}

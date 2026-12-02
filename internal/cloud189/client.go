@@ -300,8 +300,8 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 	if accessToken == "" && refreshToken == "" {
 		return errors.New("请填写 accessToken 或 refreshToken")
 	}
+	c.applyToken(TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken})
 	c.mu.Lock()
-	c.token = &TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken}
 	c.cfg.AccessToken, c.cfg.RefreshToken = accessToken, refreshToken
 	c.mu.Unlock()
 	if err := c.cfg.Save(); err != nil {
@@ -321,7 +321,11 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 // Logout 清除本地登录态（不影响云端其他设备）
 func (c *Client) Logout() error {
 	c.mu.Lock()
-	c.token = nil
+	if c.token != nil {
+		*c.token = TokenInfo{}
+	} else {
+		c.token = nil
+	}
 	c.cfg.AccessToken, c.cfg.RefreshToken = "", ""
 	c.mu.Unlock()
 	return c.cfg.Save()
@@ -439,6 +443,17 @@ func (c *Client) SetFamilyFuseSettings(mountPoint string, allowOther bool) error
 	c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther = mountPoint, allowOther
 	c.mu.Unlock()
 	return c.cfg.Save()
+}
+
+// applyToken 原地更新 token，保持 ForSpace 派生客户端共享的指针不变。
+func (c *Client) applyToken(token TokenInfo) {
+	c.mu.Lock()
+	if c.token == nil {
+		c.token = &token
+	} else {
+		*c.token = token
+	}
+	c.mu.Unlock()
 }
 
 func (c *Client) saveTokens() {
@@ -702,9 +717,7 @@ func (c *Client) getSessionByRedirectURL(redirectURL string) error {
 	if token.ResCode != 0 {
 		return errors.New(token.ResMessage)
 	}
-	c.mu.Lock()
-	c.token = &token
-	c.mu.Unlock()
+	c.applyToken(token)
 	c.saveTokens()
 	return c.RefreshSession()
 }

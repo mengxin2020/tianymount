@@ -71,6 +71,15 @@ type FuseController interface {
 	FuseUnmountFor(space string) error
 }
 
+// ResetSpaceClients 重新登录后清除派生客户端，避免缓存的云空间上下文沿用旧配置。
+func (a *Admin) ResetSpaceClients() {
+	a.spaceMu.Lock()
+	a.personalCLI = nil
+	a.familyCLI = nil
+	a.familyCLIID = ""
+	a.spaceMu.Unlock()
+}
+
 func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
 	space := r.URL.Query().Get("space")
 	fid := r.URL.Query().Get("family_id")
