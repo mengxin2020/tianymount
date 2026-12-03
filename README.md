@@ -1,4 +1,4 @@
-# tianymount
+# WorkBuddy AI开发。
 
 `tianymount` 是一个面向飞牛 NAS 的天翼云盘挂载工具。它把天翼云盘账户映射为 WebDAV 服务和本地 FUSE 目录，并提供网页管理端完成登录、文件管理、挂载和运行状态查看。
 
