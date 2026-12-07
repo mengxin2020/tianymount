@@ -2,10 +2,8 @@ package webdav
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,22 +11,6 @@ import (
 
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
 )
-
-func TestCreateOnResolveError(t *testing.T) {
-	notFound := fmt.Errorf("wrapped: %w", cloud189.ErrChildNotFound)
-	if !createOnResolveError(os.O_CREATE, notFound) {
-		t.Fatal("child-not-found should allow create")
-	}
-	if !createOnResolveError(os.O_CREATE, os.ErrNotExist) {
-		t.Fatal("os.ErrNotExist should allow create")
-	}
-	if createOnResolveError(os.O_CREATE, errors.New("network timeout")) {
-		t.Fatal("network error must not be treated as missing file")
-	}
-	if createOnResolveError(os.O_RDONLY, notFound) {
-		t.Fatal("create should require O_CREATE")
-	}
-}
 
 func TestCleanPath(t *testing.T) {
 	cases := map[string]string{

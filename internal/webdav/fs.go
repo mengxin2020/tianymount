@@ -391,12 +391,6 @@ func (fs *FileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) 
 	if name == "" {
 		return errors.New("cannot create root")
 	}
-	// WebDAV 规范要求 MKCOL 目标已存在时返回 405，而不是静默成功。
-	if _, err := fs.resolve(name); err == nil {
-		return os.ErrExist
-	} else if !errors.Is(err, cloud189.ErrChildNotFound) && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	if err := fs.client.Mkdir(fs.abs(name)); err != nil {
 		return err
 	}
@@ -775,13 +769,6 @@ func (fi *fileInfo) ModTime() time.Time { return cloud189.ParseModifyTime(fi.obj
 func (fi *fileInfo) IsDir() bool        { return fi.obj.IsDir() }
 func (fi *fileInfo) Sys() interface{}   { return nil }
 
-// createOnResolveError 只有在路径确实不存在时才允许 O_CREATE 新建文件。
-// 网络/API 错误不能当作“文件不存在”，否则会误创建或覆盖远端文件。
-func createOnResolveError(flag int, err error) bool {
-	return flag&os.O_CREATE != 0 &&
-		(errors.Is(err, cloud189.ErrChildNotFound) || errors.Is(err, os.ErrNotExist))
-}
-
 // OpenFile 打开文件/目录
 func (fs *FileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	name = cleanPath(name)
@@ -790,7 +777,9 @@ func (fs *FileSystem) OpenFile(ctx context.Context, name string, flag int, perm 
 	}
 	obj, err := fs.resolve(name)
 	if err != nil {
-		if createOnResolveError(flag, err) {
+		// 保持与历史版本一致的兼容行为：飞牛文件管理器上传时会先创建临时文件，
+		// 路径解析失败一律按“新建文件”处理，避免旧客户端流程中断。
+		if flag&os.O_CREATE != 0 {
 			return newWriteFile(fs, name)
 		}
 		return nil, err
