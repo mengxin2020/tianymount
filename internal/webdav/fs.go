@@ -391,6 +391,12 @@ func (fs *FileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) 
 	if name == "" {
 		return errors.New("cannot create root")
 	}
+	// WebDAV 规范要求 MKCOL 目标已存在时返回 405，而不是静默成功。
+	if _, err := fs.resolve(name); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, cloud189.ErrChildNotFound) && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := fs.client.Mkdir(fs.abs(name)); err != nil {
 		return err
 	}
@@ -872,10 +878,23 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 		return errors.New("cannot rename root")
 	}
 	fs.invalidateCache()
-	if path.Dir(oldName) == path.Dir(newName) {
-		return fs.client.Rename(fs.abs(oldName), path.Base(newName))
+	dstDir := path.Dir(newName)
+	if dstDir == "." {
+		dstDir = ""
 	}
-	return fs.client.MoveTo(fs.abs(oldName), fs.abs(path.Dir(newName)), path.Base(newName))
+	// 客户端（如飞牛文件管理器）常先 PUT 临时文件再 MOVE 到最终文件名。
+	// 秒传/刚上传的对象可能在云端列表里短暂不可见，移用 moveFile.action
+	// 并对“找不到源对象”做短重试，避免整次上传失败。
+	var err error
+	for i := 0; i < 3; i++ {
+		err = fs.client.MoveTo(fs.abs(oldName), fs.abs(dstDir), path.Base(newName))
+		if err == nil || !errors.Is(err, cloud189.ErrChildNotFound) {
+			return err
+		}
+		time.Sleep(300 * time.Millisecond)
+		fs.client.InvalidateCaches()
+	}
+	return err
 }
 
 // Stat 获取文件信息
