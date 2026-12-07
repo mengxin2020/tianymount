@@ -412,8 +412,9 @@ func (c *Client) resolvePath(path string) (string, error) {
 	return parentID, nil
 }
 
-// errChildNotFound 只表示“确实不存在”，用于和 List 的网络错误区分。
-var errChildNotFound = errors.New("child not found")
+// ErrChildNotFound 只表示“确实不存在”，用于和 List 的网络错误区分。
+// 上层（WebDAV）需要据此映射 os.ErrNotExist，因此对外暴露。
+var ErrChildNotFound = errors.New("child not found")
 
 func (c *Client) findChild(parentID, name string) (Object, error) {
 	objs, err := c.List(parentID)
@@ -425,5 +426,5 @@ func (c *Client) findChild(parentID, name string) (Object, error) {
 			return obj, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: %s", errChildNotFound, name)
+	return nil, fmt.Errorf("%w: %s", ErrChildNotFound, name)
 }

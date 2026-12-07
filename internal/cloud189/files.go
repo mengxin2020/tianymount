@@ -399,7 +399,7 @@ func (c *Client) Mkdir(path string) error {
 			parentID = obj.GetID()
 			continue
 		}
-		if !errors.Is(err, errChildNotFound) {
+		if !errors.Is(err, ErrChildNotFound) {
 			// 网络/API 失败时不能当作“目录不存在”继续创建。
 			return err
 		}

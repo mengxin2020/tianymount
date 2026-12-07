@@ -75,6 +75,8 @@ func (a *Admin) apiFuseMount(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
 		return
 	}
+	// 手动挂载即视为用户希望下次启动自动挂载，不接受调用方覆盖。
+	req.Auto = true
 	req.MountPoint = strings.TrimSpace(req.MountPoint)
 	if req.MountPoint == "" {
 		respondErr(w, http.StatusBadRequest, errors.New("请填写挂载点目录"))

@@ -199,6 +199,13 @@ func webdavCmd(args []string) {
 	// 只有概览页启用家庭云时才派生客户端；开关变化由 SetFamilyEnabled 重置缓存。
 	var familyMu sync.Mutex
 	var familyClient *cloud189.Client
+	var familyGen uint64 // 换账号/换家庭时递增，丢弃网络调用期间的旧派生结果
+	resetFamilyClient := func() {
+		familyMu.Lock()
+		familyClient = nil
+		familyGen++
+		familyMu.Unlock()
+	}
 	familyProvider := func() *cloud189.Client {
 		if !c.FamilyEnabled() {
 			return nil
@@ -209,6 +216,7 @@ func webdavCmd(args []string) {
 			familyMu.Unlock()
 			return c
 		}
+		gen := familyGen
 		familyMu.Unlock()
 		// 网络调用必须在锁外：否则 FamilyList 慢响应会阻塞所有 WebDAV 请求
 		_, fid := c.SpaceConfig()
@@ -222,6 +230,11 @@ func webdavCmd(args []string) {
 		}
 		cli := c.ForSpace("family", fid)
 		familyMu.Lock()
+		if familyGen != gen {
+			// 派生期间发生了账号/家庭切换，丢弃旧客户端，下次请求重试。
+			familyMu.Unlock()
+			return nil
+		}
 		if familyClient == nil {
 			familyClient = cli
 		}
@@ -245,18 +258,14 @@ func webdavCmd(args []string) {
 	adminSrv.SetFuse(fuseCtl)
 	adminSrv.SetSpaceChangeHook(func(familyID string) {
 		fsys.ResetFamily()
-		familyMu.Lock()
-		familyClient = nil
-		familyMu.Unlock()
+		resetFamilyClient()
 		if mf, ok := fuseCtl.(interface{ ResetFamily() }); ok {
 			mf.ResetFamily()
 		}
 	})
 	adminSrv.SetFamilyChangeHook(func(enabled bool) {
 		fsys.SetFamilyEnabled(enabled)
-		familyMu.Lock()
-		familyClient = nil
-		familyMu.Unlock()
+		resetFamilyClient()
 		// 开启/关闭都必须丢弃旧的家庭云 Manager；ResetFamily 会顺带卸载旧挂载。
 		// 仅调用 FuseUnmountFor 可能在从未创建 Manager 时触发家庭列表网络请求。
 		if mf, ok := fuseCtl.(interface{ ResetFamily() }); ok {
@@ -285,11 +294,9 @@ func webdavCmd(args []string) {
 	// 手动挂载会写入 auto 配置，卸载会清除，重启后行为与上次操作一致。
 	mountCtx, mountCancel := context.WithCancel(context.Background())
 	defer mountCancel()
-	personalMP, personalAllow, personalAuto := c.FuseSettings()
-	familyMP, familyAllow, familyAuto := c.FamilyFuseSettings()
-	wantPersonal := personalAuto && personalMP != ""
-	wantFamily := familyAuto && familyMP != "" && c.FamilyEnabled()
-	if wantPersonal || wantFamily {
+	personalMP, _, personalAuto := c.FuseSettings()
+	familyMP, _, familyAuto := c.FamilyFuseSettings()
+	if (personalAuto && personalMP != "") || (familyAuto && familyMP != "" && c.FamilyEnabled()) {
 		go func() {
 			select {
 			case <-mountCtx.Done():
@@ -299,18 +306,21 @@ func webdavCmd(args []string) {
 			if mountCtx.Err() != nil {
 				return
 			}
-			if wantPersonal {
-				if err := fuseCtl.FuseMount(personalMP, personalAllow); err != nil {
+			// 延迟结束后重新读取配置，避免这 1.5 秒内用户操作了挂载/卸载。
+			if mp, allow, auto := c.FuseSettings(); auto && mp != "" {
+				if err := fuseCtl.FuseMount(mp, allow); err != nil {
 					fmt.Fprintln(os.Stderr, "FUSE 自动挂载失败:", err)
 				} else {
-					fmt.Println("FUSE 已自动挂载到", personalMP)
+					fmt.Println("FUSE 已自动挂载到", mp)
 				}
 			}
-			if wantFamily {
-				if err := fuseCtl.FuseMountFor("family", familyMP, familyAllow); err != nil {
-					fmt.Fprintln(os.Stderr, "家庭云 FUSE 自动挂载失败:", err)
-				} else {
-					fmt.Println("家庭云 FUSE 已自动挂载到", familyMP)
+			if c.FamilyEnabled() {
+				if mp, allow, auto := c.FamilyFuseSettings(); auto && mp != "" {
+					if err := fuseCtl.FuseMountFor("family", mp, allow); err != nil {
+						fmt.Fprintln(os.Stderr, "家庭云 FUSE 自动挂载失败:", err)
+					} else {
+						fmt.Println("家庭云 FUSE 已自动挂载到", mp)
+					}
 				}
 			}
 		}()

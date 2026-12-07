@@ -875,9 +875,9 @@ func (fs *FileSystem) Rename(ctx context.Context, oldName, newName string) error
 func (fs *FileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	obj, err := fs.resolve(name)
 	if err != nil {
-		// 云端 findChild 返回 "not found: xxx" 普通错误；WebDAV 协议层
-		// （如 moveFiles 的 Stat(dst)）依赖 os.ErrNotExist 判断目标是否存在。
-		if strings.HasPrefix(err.Error(), "not found:") {
+		// WebDAV 协议层（如 moveFiles 的 Stat(dst)）依赖 os.ErrNotExist
+		// 判断目标是否存在；必须用哨兵错误识别，不能依赖错误文案。
+		if errors.Is(err, cloud189.ErrChildNotFound) || errors.Is(err, os.ErrNotExist) {
 			return nil, os.ErrNotExist
 		}
 		return nil, err
