@@ -594,6 +594,8 @@
       if (mountBtn) mountBtn.disabled = mounted;
       if (unmountBtn) unmountBtn.disabled = !mounted;
       if (d.mountpoint) self.E('mp').value = d.mountpoint;
+      var allowBox = self.E('allowOther');
+      if (allowBox) allowBox.checked = !!d.allow_other_cfg;
       self.E('mountHint').textContent = d.error || (d.mounted ? ('挂载于 ' + (d.mountpoint || '—')) : '本空间可单独挂载到一个本地目录');
     }).catch(function (e) { self.E('mountHint').textContent = e.message; });
   };
@@ -608,7 +610,9 @@
   Panel.prototype.doMount = function () {
     var self = this, mp = (this.E('mp').value || '').trim();
     if (!mp) { toast('请填写挂载位置', true); return; }
-    post('/_admin/api/fuse/mount', { space: this.space, mountpoint: mp, allow_other: true, auto: false }).then(function () {
+    var allowBox = this.E('allowOther');
+    var allowOther = allowBox ? !!allowBox.checked : false;
+    post('/_admin/api/fuse/mount', { space: this.space, mountpoint: mp, allow_other: allowOther, auto: true }).then(function () {
       toast('已挂载'); self.closeMountPop(); self.loadFuse();
     }).catch(function (e) { toast(e.message, true); });
   };

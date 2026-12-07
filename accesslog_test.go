@@ -19,3 +19,12 @@ func TestOneLineTruncatesRunes(t *testing.T) {
 		t.Fatalf("not truncated: %d runes", len([]rune(out)))
 	}
 }
+
+func TestRedactQueryHidesSecrets(t *testing.T) {
+	raw := "path=%E5%AE%B6%E5%BA%AD%E4%BA%91&access_token=secret123&pass=abc&x=1"
+	got := redactQuery(raw)
+	want := "path=家庭云&access_token=***&pass=***&x=1"
+	if got != want {
+		t.Fatalf("redactQuery = %q, want %q", got, want)
+	}
+}

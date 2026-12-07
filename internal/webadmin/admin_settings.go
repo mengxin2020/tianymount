@@ -63,6 +63,10 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		} else if req.WebDAVPass != "" {
 			newPass = req.WebDAVPass
 		}
+		if newUser != "" && newPass == "" {
+			respondErr(w, http.StatusBadRequest, errors.New("WebDAV 用户名非空时密码不能为空；如需关闭认证请清空用户名"))
+			return
+		}
 		if err := a.client.SetWebDAVCredentials(newUser, newPass); err != nil {
 			respondErr(w, http.StatusInternalServerError, err)
 			return

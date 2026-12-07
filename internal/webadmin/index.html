@@ -354,6 +354,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
             <div class="qb-pop" id="mountPop-personal" data-role="mountPop" hidden>
               <h4>FUSE 本地挂载</h4>
               <label>挂载点目录<input type="text" data-role="mp" placeholder="如 /vol1/1000/网盘"></label>
+              <label class="check"><input type="checkbox" data-role="allowOther"> 允许其他用户访问（需系统开启 user_allow_other）</label>
               <div class="row"><button class="btn ghost sm" data-act="browse" type="button">浏览…</button></div>
               <p class="hint" data-role="mountHint" style="margin:0"></p>
               <div class="row"><button class="btn sm" data-act="domount" type="button">挂载</button><button class="btn ghost sm" data-act="dounmount" type="button" disabled>卸载</button></div>
@@ -394,6 +395,7 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
             <div class="qb-pop" id="mountPop-family" data-role="mountPop" hidden>
               <h4>FUSE 本地挂载</h4>
               <label>挂载点目录<input type="text" data-role="mp" placeholder="如 /vol1/1000/家庭云"></label>
+              <label class="check"><input type="checkbox" data-role="allowOther"> 允许其他用户访问（需系统开启 user_allow_other）</label>
               <div class="row"><button class="btn ghost sm" data-act="browse" type="button">浏览…</button></div>
               <p class="hint" data-role="mountHint" style="margin:0"></p>
               <div class="row"><button class="btn sm" data-act="domount" type="button">挂载</button><button class="btn ghost sm" data-act="dounmount" type="button" disabled>卸载</button></div>

@@ -40,16 +40,10 @@ func (a *Admin) apiFuse(w http.ResponseWriter, r *http.Request) {
 	}
 	mp, allow, auto := a.client.FuseSettings()
 	if space == "family" {
-		fmp, fallow := a.client.FamilyFuseSettings()
-		if fmp == "" {
-			fmp = "/vol1/1000/家庭云"
-		}
-		mp = fmp
-		allow = fallow
-		auto = false
+		mp, allow, auto = a.client.FamilyFuseSettings()
 	}
 	if space == "family" {
-		data["mountpoint"] = mp // 家庭云用独立默认位置，不受 Manager 初始 personal 路径影响
+		data["mountpoint"] = mp // 家庭云使用自己保存的挂载点，不再提供默认位置
 	} else if cur, _ := data["mountpoint"].(string); cur == "" {
 		data["mountpoint"] = mp
 	}
@@ -96,7 +90,7 @@ func (a *Admin) apiFuseMount(w http.ResponseWriter, r *http.Request) {
 			respondErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := a.client.SetFamilyFuseSettings(clean, req.AllowOther); err != nil {
+		if err := a.client.SetFamilyFuseSettings(clean, req.AllowOther, req.Auto); err != nil {
 			fmt.Fprintln(os.Stderr, "[admin] save family fuse settings:", err)
 		}
 	} else {
@@ -120,17 +114,10 @@ func (a *Admin) apiFuseUnmount(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, errors.New("当前平台不支持 FUSE"))
 		return
 	}
-	// 可选：同时更新“开机自动挂载”配置
 	var req struct {
-		Auto  *bool  `json:"auto"`
 		Space string `json:"space"`
 	}
-	if err := decodeJSON(r, &req); err == nil && req.Auto != nil && req.Space != "family" {
-		mp, allow, _ := a.client.FuseSettings()
-		if err := a.client.SetFuseSettings(mp, allow, *req.Auto); err != nil {
-			fmt.Fprintln(os.Stderr, "[admin] save fuse auto:", err)
-		}
-	}
+	_ = decodeJSON(r, &req)
 	if req.Space == "family" && !a.client.FamilyEnabled() {
 		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用"))
 		return
@@ -144,6 +131,18 @@ func (a *Admin) apiFuseUnmount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondErr(w, http.StatusBadRequest, err)
 		return
+	}
+	// 卸载后必须关闭自动挂载，避免下次启动又挂回来。
+	if req.Space == "family" {
+		mp, allow, _ := a.client.FamilyFuseSettings()
+		if err := a.client.SetFamilyFuseSettings(mp, allow, false); err != nil {
+			fmt.Fprintln(os.Stderr, "[admin] save family fuse auto:", err)
+		}
+	} else {
+		mp, allow, _ := a.client.FuseSettings()
+		if err := a.client.SetFuseSettings(mp, allow, false); err != nil {
+			fmt.Fprintln(os.Stderr, "[admin] save fuse auto:", err)
+		}
 	}
 	respondOK(w, map[string]interface{}{"msg": "已卸载", "space": req.Space})
 }

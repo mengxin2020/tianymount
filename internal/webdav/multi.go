@@ -24,6 +24,7 @@ type MultiFileSystem struct {
 	family        *FileSystem
 	familyMu      sync.Mutex
 	familyTried   bool
+	familyEpoch   uint64 // 每次重置递增，丢弃网络调用期间的旧派生结果
 	familyProvide func() *cloud189.Client
 	shadowChecked bool
 	shadowed      bool // 个人云根目录已有同名「家庭云」真实目录
@@ -45,38 +46,49 @@ func (m *MultiFileSystem) ResetFamily() {
 	m.familyMu.Lock()
 	m.familyTried = false
 	m.family = nil
+	m.familyEpoch++
 	m.shadowChecked = false
 	m.shadowed = false
 	m.familyMu.Unlock()
 }
 
 func (m *MultiFileSystem) familyFS() *FileSystem {
-	m.familyMu.Lock()
-	if m.familyTried || m.family != nil {
-		f := m.family
+	for {
+		m.familyMu.Lock()
+		if m.familyTried || m.family != nil {
+			f := m.family
+			m.familyMu.Unlock()
+			return f
+		}
+		epoch := m.familyEpoch
 		m.familyMu.Unlock()
-		return f
+
+		// provider 可能做 FamilyList 网络调用，必须在锁外执行，
+		// 否则慢响应会让所有需要 familyMu 的 WebDAV 请求排队。
+		if m.familyProvide == nil {
+			return nil
+		}
+		c := m.familyProvide()
+		if c == nil {
+			return nil // 网络抖动时下次请求重试
+		}
+		fs := NewFileSystem(c)
+		fs.SetReadOnly(m.personal.ReadOnly())
+
+		m.familyMu.Lock()
+		if m.familyEpoch != epoch {
+			// 派生期间开关/账号已变化，丢弃旧客户端并按最新状态重试。
+			m.familyMu.Unlock()
+			continue
+		}
+		if m.family == nil {
+			m.family = fs
+			m.familyTried = true
+		}
+		result := m.family
+		m.familyMu.Unlock()
+		return result
 	}
-	m.familyMu.Unlock()
-	// provider 可能做 FamilyList 网络调用，必须在锁外执行，
-	// 否则慢响应会让所有需要 familyMu 的 WebDAV 请求排队。
-	if m.familyProvide == nil {
-		return nil
-	}
-	c := m.familyProvide()
-	if c == nil {
-		return nil // 网络抖动时下次请求重试
-	}
-	fs := NewFileSystem(c)
-	fs.SetReadOnly(m.personal.ReadOnly())
-	m.familyMu.Lock()
-	if m.family == nil {
-		m.family = fs
-		m.familyTried = true
-	}
-	result := m.family
-	m.familyMu.Unlock()
-	return result
 }
 
 // SetBase / SetReadOnly 保持与原 FileSystem 一致的管理端接口。
@@ -98,22 +110,41 @@ func (m *MultiFileSystem) familyVirtualEnabled() bool {
 		return false
 	}
 	m.familyMu.Lock()
-	defer m.familyMu.Unlock()
-	if !m.shadowChecked {
-		// 只在成功取得列表后才标记已检查；网络失败时下次请求重试
-		if root, err := m.personal.rootObject(); err == nil {
-			if objs, err := m.personal.cachedDirList(root.GetID()); err == nil {
-				for _, o := range objs {
-					if o.GetName() == familyPrefix {
-						m.shadowed = true
-						break
-					}
-				}
-				m.shadowChecked = true
-			}
+	checked, shadowed, epoch := m.shadowChecked, m.shadowed, m.familyEpoch
+	m.familyMu.Unlock()
+	if checked {
+		return !shadowed
+	}
+
+	// rootObject/cachedDirList 可能走云 API，必须在 familyMu 外执行。
+	root, err := m.personal.rootObject()
+	if err != nil {
+		return !shadowed
+	}
+	objs, err := m.personal.cachedDirList(root.GetID())
+	if err != nil {
+		return !shadowed // 网络失败时下次请求重试，不改变现有可见性
+	}
+	shadow := false
+	for _, o := range objs {
+		if o.GetName() == familyPrefix {
+			shadow = true
+			break
 		}
 	}
-	return !m.shadowed
+	m.familyMu.Lock()
+	// 检查期间若账号/开关变化或家庭云被关闭，丢弃旧结果。
+	if m.familyEpoch != epoch || m.family == nil {
+		m.familyMu.Unlock()
+		return false
+	}
+	if !m.shadowChecked {
+		m.shadowed = shadow
+		m.shadowChecked = true
+	}
+	shadowed = m.shadowed
+	m.familyMu.Unlock()
+	return !shadowed
 }
 
 // splitName 判断路径属于家庭云还是个人云，并返回去掉虚拟前缀后的子路径。

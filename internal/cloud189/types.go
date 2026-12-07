@@ -2,6 +2,7 @@ package cloud189
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -72,6 +73,7 @@ type Config struct {
 	// 家庭云独立的 FUSE 挂载配置
 	FamilyFuseMountPoint string `json:"family_fuse_mount_point,omitempty"`
 	FamilyFuseAllowOther bool   `json:"family_fuse_allow_other,omitempty"`
+	FamilyFuseAuto       bool   `json:"family_fuse_auto,omitempty"`
 }
 
 // 配置文件写入锁。放在包级别而不是 Config 内，避免 ForSpace 复制配置时复制 mutex。
@@ -154,9 +156,25 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	// 原子写入，避免进程异常退出时配置文件被截断
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	// 原子写入：进程内由 configSaveMu 串行化，进程间用唯一临时文件避免
+	// 多个实例同时写同一个 .tmp 互相覆盖。
+	tf, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("save config %s: %w", p, err)
+	}
+	tmp := tf.Name()
+	if err := tf.Chmod(0600); err != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("save config %s: %w", p, err)
+	}
+	if _, err := tf.Write(data); err != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("save config %s: %w", p, err)
+	}
+	if err := tf.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("save config %s: %w", p, err)
 	}
 	if err := os.Rename(tmp, p); err != nil {
@@ -394,6 +412,9 @@ func (c *Client) resolvePath(path string) (string, error) {
 	return parentID, nil
 }
 
+// errChildNotFound 只表示“确实不存在”，用于和 List 的网络错误区分。
+var errChildNotFound = errors.New("child not found")
+
 func (c *Client) findChild(parentID, name string) (Object, error) {
 	objs, err := c.List(parentID)
 	if err != nil {
@@ -404,5 +425,5 @@ func (c *Client) findChild(parentID, name string) (Object, error) {
 			return obj, nil
 		}
 	}
-	return nil, fmt.Errorf("not found: %s", name)
+	return nil, fmt.Errorf("%w: %s", errChildNotFound, name)
 }

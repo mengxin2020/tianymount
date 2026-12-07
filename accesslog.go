@@ -231,11 +231,7 @@ func accessLog(kind string, next http.Handler) http.Handler {
 			shownPath = decoded
 		}
 		if r.URL.RawQuery != "" {
-			q, err := url.QueryUnescape(r.URL.RawQuery)
-			if err != nil {
-				q = r.URL.RawQuery
-			}
-			shownPath += "?" + q
+			shownPath += "?" + redactQuery(r.URL.RawQuery)
 		}
 		shownPath = oneLine(shownPath, 512)
 		line := fmt.Sprintf("%s [%s] %s | 来源=%s | %s %s%s 结果=%s HTTP %d | 耗时=%s | 响应=%s",
@@ -364,6 +360,30 @@ func stringify(v interface{}) string {
 	default:
 		return oneLine(fmt.Sprint(x), 120)
 	}
+}
+
+// redactQuery 在解码显示前先遮蔽 query 中的敏感值，保留普通参数的解码效果。
+func redactQuery(raw string) string {
+	parts := strings.Split(raw, "&")
+	for i, p := range parts {
+		key, _, hasValue := strings.Cut(p, "=")
+		if !hasValue {
+			continue
+		}
+		decodedKey, err := url.QueryUnescape(key)
+		if err != nil {
+			decodedKey = key
+		}
+		if !isSecretKey(decodedKey) {
+			continue
+		}
+		parts[i] = key + "=***"
+	}
+	redacted := strings.Join(parts, "&")
+	if decoded, err := url.QueryUnescape(redacted); err == nil {
+		return decoded
+	}
+	return redacted
 }
 
 func oneLine(s string, max int) string {

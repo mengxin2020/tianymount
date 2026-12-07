@@ -62,6 +62,7 @@ func usage() {
 
 通用环境变量:
   TIANYI_TMPDIR    上传临时目录
+  TIANYI_MAX_UPLOAD_MB  管理端单次上传上限（MB，默认 10240，0 表示不限）
   TIANYI_USER      WebDAV 用户名
   TIANYI_PASS      WebDAV 密码
   TIANYI_ADMIN_PASS 管理端密码（仅首次写入配置）
@@ -190,6 +191,7 @@ func webdavCmd(args []string) {
 		}
 		if err := c.SetWebDAVCredentials(*user, *pass); err != nil {
 			fmt.Fprintln(os.Stderr, "保存 WebDAV 凭据失败:", err)
+			os.Exit(1)
 		}
 	}
 
@@ -255,7 +257,11 @@ func webdavCmd(args []string) {
 		familyMu.Lock()
 		familyClient = nil
 		familyMu.Unlock()
-		if !enabled {
+		// 开启/关闭都必须丢弃旧的家庭云 Manager；ResetFamily 会顺带卸载旧挂载。
+		// 仅调用 FuseUnmountFor 可能在从未创建 Manager 时触发家庭列表网络请求。
+		if mf, ok := fuseCtl.(interface{ ResetFamily() }); ok {
+			mf.ResetFamily()
+		} else if !enabled {
 			_ = fuseCtl.FuseUnmountFor("family")
 		}
 	})
@@ -275,10 +281,15 @@ func webdavCmd(args []string) {
 			}
 		}
 	})
-	// 按配置自动挂载；使用可取消 context，退出时不再启动后台挂载
+	// 按配置自动挂载；使用可取消 context，退出时不再启动后台挂载。
+	// 手动挂载会写入 auto 配置，卸载会清除，重启后行为与上次操作一致。
 	mountCtx, mountCancel := context.WithCancel(context.Background())
 	defer mountCancel()
-	if mp, allowOther, auto := c.FuseSettings(); auto && mp != "" {
+	personalMP, personalAllow, personalAuto := c.FuseSettings()
+	familyMP, familyAllow, familyAuto := c.FamilyFuseSettings()
+	wantPersonal := personalAuto && personalMP != ""
+	wantFamily := familyAuto && familyMP != "" && c.FamilyEnabled()
+	if wantPersonal || wantFamily {
 		go func() {
 			select {
 			case <-mountCtx.Done():
@@ -288,10 +299,19 @@ func webdavCmd(args []string) {
 			if mountCtx.Err() != nil {
 				return
 			}
-			if err := fuseCtl.FuseMount(mp, allowOther); err != nil {
-				fmt.Fprintln(os.Stderr, "FUSE 自动挂载失败:", err)
-			} else {
-				fmt.Println("FUSE 已自动挂载到", mp)
+			if wantPersonal {
+				if err := fuseCtl.FuseMount(personalMP, personalAllow); err != nil {
+					fmt.Fprintln(os.Stderr, "FUSE 自动挂载失败:", err)
+				} else {
+					fmt.Println("FUSE 已自动挂载到", personalMP)
+				}
+			}
+			if wantFamily {
+				if err := fuseCtl.FuseMountFor("family", familyMP, familyAllow); err != nil {
+					fmt.Fprintln(os.Stderr, "家庭云 FUSE 自动挂载失败:", err)
+				} else {
+					fmt.Println("家庭云 FUSE 已自动挂载到", familyMP)
+				}
 			}
 		}()
 	}
@@ -388,7 +408,13 @@ func lsCmd(args []string) {
 // webdavWriteMethod 判断会修改数据的 WebDAV 方法
 func webdavWriteMethod(m string) bool {
 	switch m {
-	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "POST":
+	// 常规写操作
+	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "POST", "PATCH":
+		return true
+	// WebDAV 扩展方法：锁、版本、工作区、日历、ACL 等都可能改变服务端状态
+	case "LOCK", "UNLOCK", "MKACTIVITY", "CHECKOUT", "CHECKIN", "MERGE",
+		"MKWORKSPACE", "VERSION-CONTROL", "BASELINE-CONTROL",
+		"MKCALENDAR", "ACL", "BIND", "REBIND", "UNBIND":
 		return true
 	}
 	return false

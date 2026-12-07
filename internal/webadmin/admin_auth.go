@@ -9,11 +9,88 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const (
+	maxLoginFailures   = 5
+	loginLockDuration  = time.Minute
+	loginFailureTTL    = 24 * time.Hour
+	loginFailureMaxIPs = 1000
+)
+
+// adminClientIP 只取 RemoteAddr，不使用可伪造的 X-Forwarded-For。
+func adminClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.Trim(host, "[]")
+}
+
+// loginAllowed 检查该来源是否因连续失败被临时锁定；返回剩余锁定时间。
+func (a *Admin) loginAllowed(key string) (bool, time.Duration) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	f := a.loginFails[key]
+	if f == nil {
+		return true, 0
+	}
+	now := time.Now()
+	if !f.lockedUntil.IsZero() {
+		if now.Before(f.lockedUntil) {
+			return false, f.lockedUntil.Sub(now)
+		}
+		delete(a.loginFails, key)
+		return true, 0
+	}
+	if now.Sub(f.last) > loginFailureTTL {
+		delete(a.loginFails, key)
+	}
+	return true, 0
+}
+
+func (a *Admin) recordLoginFailure(key string) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if a.loginFails == nil {
+		a.loginFails = make(map[string]*loginFailure)
+	}
+	now := time.Now()
+	f := a.loginFails[key]
+	if f == nil || now.Sub(f.last) > loginFailureTTL {
+		f = &loginFailure{}
+		a.loginFails[key] = f
+	}
+	f.count++
+	f.last = now
+	if f.count >= maxLoginFailures {
+		f.lockedUntil = now.Add(loginLockDuration)
+		f.count = 0
+	}
+	// 防止长期运行下被大量来源撑爆内存。
+	if len(a.loginFails) > loginFailureMaxIPs {
+		for k, v := range a.loginFails {
+			if now.Sub(v.last) > loginFailureTTL {
+				delete(a.loginFails, k)
+			}
+		}
+		// 突发大量新来源时旧条目都还在 TTL 内，整体丢弃避免无界增长。
+		if len(a.loginFails) > loginFailureMaxIPs*4 {
+			a.loginFails = make(map[string]*loginFailure)
+		}
+	}
+}
+
+func (a *Admin) clearLoginFailures(key string) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	delete(a.loginFails, key)
+}
 
 // checkAdmin 校验管理端身份。
 // 密码为空时不再直接放行：启动网页服务时由 main.ensureAdminPassword 生成管理密码。
@@ -25,12 +102,21 @@ func (a *Admin) checkAdmin(r *http.Request) bool {
 	if a.checkAuthCookie(r, pass) {
 		return true
 	}
-	// 兼容 curl / WebDAV 风格的 Basic 认证
+	// 兼容 curl / WebDAV 风格的 Basic 认证；同样纳入失败限流。
 	_, p, ok := r.BasicAuth()
 	if !ok {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(p), []byte(pass)) == 1
+	key := adminClientIP(r)
+	if allowed, _ := a.loginAllowed(key); !allowed {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(p), []byte(pass)) == 1 {
+		a.clearLoginFailures(key)
+		return true
+	}
+	a.recordLoginFailure(key)
+	return false
 }
 
 // passwordFingerprint 用于把 Cookie 与当前密码绑定；改密码后旧 Cookie 立即失效。
@@ -128,10 +214,19 @@ func (a *Admin) apiAuth(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusServiceUnavailable, errors.New("管理密码未初始化，请重启服务"))
 		return
 	}
+	key := adminClientIP(r)
+	if allowed, retry := a.loginAllowed(key); !allowed {
+		secs := int(retry.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		respondErr(w, http.StatusTooManyRequests, fmt.Errorf("密码尝试次数过多，请 %d 秒后重试", secs))
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(pass)) != 1 {
+		a.recordLoginFailure(key)
 		respondErr(w, http.StatusUnauthorized, errors.New("密码错误"))
 		return
 	}
+	a.clearLoginFailures(key)
 	a.setAuthCookie(w, r, pass)
 	respondOK(w, map[string]interface{}{"msg": "登录成功"})
 }

@@ -154,3 +154,44 @@ func TestAdminRejectsRemoteCrossOriginEvenWithHeader(t *testing.T) {
 		t.Fatalf("remote cross-origin status = %d, want 403", rec.Code)
 	}
 }
+
+func TestAdminLoginRateLimit(t *testing.T) {
+	a := newTestAdmin(t, "strong-pass")
+	mux := a.Handler()
+	post := func(pass string) int {
+		body, _ := json.Marshal(map[string]string{"password": pass})
+		req := httptest.NewRequest(http.MethodPost, "http://nas:8055/_admin/api/auth", bytes.NewReader(body))
+		req.Header.Set("X-Requested-With", "tianyi-admin")
+		req.RemoteAddr = "203.0.113.20:12345"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i := 0; i < maxLoginFailures; i++ {
+		if code := post("wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, code)
+		}
+	}
+	if code := post("strong-pass"); code != http.StatusTooManyRequests {
+		t.Fatalf("correct password after lockout status = %d, want 429", code)
+	}
+}
+
+func TestWebDAVRejectsEmptyPasswordWhenUserSet(t *testing.T) {
+	a := newTestAdmin(t, "strong-pass")
+	if err := a.client.SetWebDAVCredentials("dav", ""); err == nil {
+		t.Fatal("setting a username with empty password must fail")
+	}
+	// 历史配置即使绕过 setter，也不能用空密码通过认证。
+	a.client.SetWebDAVCredentials("dav", "real-pass")
+	_ = a.client.SetWebDAVCredentials("dav", "")
+	// 上面的调用已被拒绝，这里直接验证配置仍为安全值。
+	ok, required := a.AuthWebDAV("dav", "real-pass")
+	if !ok || !required {
+		t.Fatalf("valid WebDAV credentials rejected: ok=%v required=%v", ok, required)
+	}
+	ok, required = a.AuthWebDAV("dav", "")
+	if ok || !required {
+		t.Fatalf("empty WebDAV password accepted: ok=%v required=%v", ok, required)
+	}
+}

@@ -67,6 +67,16 @@ type Admin struct {
 	authSecret [32]byte
 	authMu     sync.Mutex
 	sessions   map[string]int64 // token -> 过期时间（Unix 秒）
+
+	// 管理端登录失败限流：同时覆盖 /api/auth 和 Basic 认证爆破
+	loginMu    sync.Mutex
+	loginFails map[string]*loginFailure
+}
+
+type loginFailure struct {
+	count       int
+	last        time.Time
+	lockedUntil time.Time
 }
 
 // clientFor 按请求的 space 参数返回对应云空间的客户端。
@@ -134,7 +144,7 @@ func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
 }
 
 func New(c *cloud189.Client, version string) *Admin {
-	a := &Admin{client: c, version: version, started: time.Now(), status: "idle", sessions: make(map[string]int64)}
+	a := &Admin{client: c, version: version, started: time.Now(), status: "idle", sessions: make(map[string]int64), loginFails: make(map[string]*loginFailure)}
 	if _, err := rand.Read(a.authSecret[:]); err != nil {
 		// 极少数环境下系统随机数不可用；退化为时间+进程号，仍避免把密码本身用作密钥
 		binary.LittleEndian.PutUint64(a.authSecret[:8], uint64(time.Now().UnixNano()))
@@ -166,6 +176,10 @@ func (a *Admin) AuthWebDAV(user, pass string) (ok bool, required bool) {
 	wantUser, wantPass := a.client.WebDAVCredentials()
 	if wantUser == "" {
 		return true, false
+	}
+	// 历史配置若出现“有用户名、空密码”，拒绝所有请求而不是放行。
+	if wantPass == "" {
+		return false, true
 	}
 	uOK := subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
 	pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(wantPass)) == 1

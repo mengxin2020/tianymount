@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -217,32 +218,32 @@ func (a *Admin) apiLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) apiRefresh(w http.ResponseWriter, r *http.Request) {
-	if a.client.IsLoggedIn() {
-		// 已登录时也要取消仍在轮询的二维码，避免旧扫码覆盖当前账号
-		a.mu.Lock()
-		a.cancelQRFlow()
-		a.mu.Unlock()
-		respondOK(w, map[string]interface{}{"msg": "登录状态正常"})
-		return
-	}
+	// 即使当前看起来已登录也要刷新：token 可能已在服务端过期。
 	err := a.client.RefreshSession()
 	if err != nil {
 		err = a.client.RefreshToken()
 	}
-	if err != nil {
-		a.mu.Lock()
+
+	a.mu.Lock()
+	a.cancelQRFlow() // 取消仍在轮询的二维码，避免旧扫码覆盖当前账号
+	if err == nil {
+		a.status = "success"
+		a.errMsg = ""
+	} else if !a.client.IsLoggedIn() {
 		a.status = "error"
 		a.errMsg = err.Error()
-		a.mu.Unlock()
-		respondErr(w, http.StatusBadRequest, err)
+	}
+	a.mu.Unlock()
+
+	if err != nil {
+		if a.client.IsLoggedIn() {
+			respondErr(w, http.StatusBadRequest, fmt.Errorf("刷新登录态失败，当前会话仍可用: %w", err))
+		} else {
+			respondErr(w, http.StatusBadRequest, err)
+		}
 		return
 	}
-	a.mu.Lock()
-	a.cancelQRFlow()
-	a.status = "success"
-	a.errMsg = ""
-	a.mu.Unlock()
-	respondOK(w, map[string]interface{}{"msg": "登录状态已恢复"})
+	respondOK(w, map[string]interface{}{"msg": "登录状态已刷新"})
 }
 
 func (a *Admin) apiQuota(w http.ResponseWriter, r *http.Request) {

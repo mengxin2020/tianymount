@@ -16,6 +16,30 @@ import (
 	"github.com/tianyi-mount/tianyi-mount/internal/cloud189"
 )
 
+// defaultAdminUploadLimit 是管理端单次上传的总量上限，防止认证用户把临时盘写满。
+// 可通过 TIANYI_MAX_UPLOAD_MB 调整；设为 0 表示显式关闭限制。
+const defaultAdminUploadLimit = int64(10) << 30 // 10 GiB
+
+// adminUploadLimit 读取上传上限配置（单位 MB）。无效值回退到默认值。
+func adminUploadLimit() int64 {
+	v := strings.TrimSpace(os.Getenv("TIANYI_MAX_UPLOAD_MB"))
+	if v == "" {
+		return defaultAdminUploadLimit
+	}
+	mb, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || mb < 0 {
+		return defaultAdminUploadLimit
+	}
+	if mb == 0 {
+		return 0
+	}
+	// 避免移位溢出，最高按 1 TiB 处理。
+	if mb > 1<<20 {
+		mb = 1 << 20
+	}
+	return mb << 20
+}
+
 type listItem struct {
 	Name  string `json:"name"`
 	Dir   bool   `json:"dir"`
@@ -272,6 +296,8 @@ func (a *Admin) apiUpload(w http.ResponseWriter, r *http.Request) {
 		tmpDir = v
 	}
 	results := make([]opResult, 0, 4)
+	limit := adminUploadLimit()
+	var uploaded int64
 	for {
 		part, perr := mr.NextPart()
 		if perr == io.EOF {
@@ -298,14 +324,32 @@ func (a *Admin) apiUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tmpName := tmp.Name()
-		_, cerr := io.Copy(tmp, part)
+		if limit > 0 && uploaded >= limit {
+			_ = tmp.Close()
+			_ = part.Close()
+			_ = os.Remove(tmpName)
+			results = append(results, opResult{Name: name, Error: "单次上传总量超过限制"})
+			continue
+		}
+		var copied int64
+		var cerr error
+		if limit > 0 {
+			remaining := limit - uploaded
+			copied, cerr = io.CopyN(tmp, part, remaining+1)
+			if cerr == nil && copied > remaining {
+				cerr = errors.New("文件超过单次上传总量限制")
+			}
+		} else {
+			copied, cerr = io.Copy(tmp, part)
+		}
 		_ = tmp.Close()
 		_ = part.Close()
-		if cerr != nil {
+		if cerr != nil && !errors.Is(cerr, io.EOF) {
 			_ = os.Remove(tmpName)
 			results = append(results, opResult{Name: name, Error: cerr.Error()})
 			continue
 		}
+		uploaded += copied
 		res, uerr := cl.UploadFromPath(tmpName, name, dirID, overwrite)
 		_ = os.Remove(tmpName)
 		if uerr != nil {

@@ -313,7 +313,7 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 			return inode, fs.OK
 		}
 	}
-	objs, err := cachedList(n.client, n.id)
+	objs, err := cachedList(n.client, n.getID())
 	if err != nil {
 		objs = nil
 	}
@@ -347,7 +347,7 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	if !n.isDirectory() {
 		return nil, syscall.ENOTDIR
 	}
-	objs, err := cachedList(n.client, n.id)
+	objs, err := cachedList(n.client, n.getID())
 	if err != nil {
 		return nil, syscall.EIO
 	}

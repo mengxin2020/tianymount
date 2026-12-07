@@ -68,10 +68,16 @@ func (m *Manager) FuseStatus() map[string]interface{} {
 	return st
 }
 
+// fuseMountSource / fuseFSType 与 go-fuse 的 MountOptions{FsName, Name} 对应，
+// 用于识别“本应用自己的”遗留挂载，避免误卸载其他文件系统。
+const (
+	fuseMountSource = "tianyi-mount"
+	fuseFSType      = "fuse." + fuseMountSource
+)
+
 // FuseMount 挂载到指定目录（非阻塞，后台运行）。
-// allowOther 保留是为了兼容管理端接口；为了让飞牛文件管理器以普通用户访问，
-// 实际始终强制开启 allow_other（见下方 MountOptions）。
-func (m *Manager) FuseMount(mountPoint string, _ bool) error {
+// allowOther 按调用方配置生效；未开启时不会添加 allow_other 挂载选项。
+func (m *Manager) FuseMount(mountPoint string, allowOther bool) error {
 	mp := filepath.Clean(strings.TrimSpace(mountPoint))
 	if mp == "" || mp == "/" || mp == "." {
 		return errors.New("请填写有效的挂载点目录")
@@ -95,13 +101,19 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 		m.mu.Unlock()
 	}()
 
-	// 先清理上次异常退出留下的挂载点（此时目录 Stat 会失败，不能先 MkdirAll）
-	if isMountPoint(mp) {
+	// 只清理上次异常退出留下的“本应用”挂载。目标路径若被 bind mount、
+	// 其他 FUSE 文件系统占用，必须报错让用户处理，绝不能替用户卸载。
+	if isMountPoint(mp) && !isTianyiMount(mp) {
+		err := fmt.Errorf("挂载点 %s 已被其他文件系统占用，请先卸载", mp)
+		m.setLastErr(err)
+		return err
+	}
+	if isTianyiMount(mp) {
 		_ = syscall.Unmount(mp, syscall.MNT_DETACH)
-		for i := 0; i < 20 && isMountPoint(mp); i++ {
+		for i := 0; i < 20 && isTianyiMount(mp); i++ {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if isMountPoint(mp) {
+		if isTianyiMount(mp) {
 			err := fmt.Errorf("挂载点 %s 仍被占用，无法重新挂载", mp)
 			m.setLastErr(err)
 			return err
@@ -134,10 +146,10 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 		AttrTimeout:  &ttl,
 		EntryTimeout: &ttl,
 		MountOptions: fuse.MountOptions{
-			// 飞牛文件管理器以普通用户访问挂载点，必须允许其他用户，否则显示“权限不足”。
-			AllowOther: true,
-			FsName:     "tianyi-mount",
-			Name:       "tianyi-mount",
+			// 只有用户显式开启时才允许其他用户访问；默认不修改系统 user_allow_other 策略。
+			AllowOther: allowOther,
+			FsName:     fuseMountSource,
+			Name:       fuseMountSource,
 		},
 	}
 	server, err := fs.Mount(mp, root, opts)
@@ -150,7 +162,7 @@ func (m *Manager) FuseMount(mountPoint string, _ bool) error {
 	m.server = server
 	m.mountPoint = mp
 	m.since = time.Now()
-	m.allowOther = true
+	m.allowOther = allowOther
 	m.lastErr = ""
 	m.mu.Unlock()
 
@@ -190,6 +202,9 @@ func (m *Manager) FuseUnmount() error {
 			mp = m.initial
 		}
 		if mp != "" && isMountPoint(mp) {
+			if !isTianyiMount(mp) {
+				return fmt.Errorf("挂载点 %s 已挂载其他文件系统，未执行卸载", mp)
+			}
 			if err := syscall.Unmount(mp, syscall.MNT_DETACH); err != nil {
 				return fmt.Errorf("卸载失败: %w", err)
 			}
@@ -248,7 +263,7 @@ func (m *Manager) CleanStale() {
 	if mp == "" || active {
 		return
 	}
-	if isMountPoint(mp) {
+	if isTianyiMount(mp) {
 		_ = syscall.Unmount(mp, syscall.MNT_DETACH)
 	}
 }
@@ -298,23 +313,56 @@ func octalUnescape(s string) string {
 	return string(out)
 }
 
-// isMountPoint 判断目录是否已经是一个挂载点
-func isMountPoint(p string) bool {
-	data, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false
-	}
+// mountInfoFor 在 mountinfo 中查找路径对应的挂载类型与来源。
+// mountinfo 格式：... 挂载点 ... - fstype source superoptions
+func mountInfoFor(data, p string) (fstype, source string, found bool) {
 	p = strings.TrimRight(p, "/")
-	for _, line := range strings.Split(string(data), "\n") {
+	for _, line := range strings.Split(data, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 5 {
 			continue
 		}
 		// mountinfo 用八进制转义特殊字符（\040=空格、\011=Tab、\134=反斜杠等）
 		mp := octalUnescape(fields[4])
-		if strings.TrimRight(mp, "/") == p {
-			return true
+		if strings.TrimRight(mp, "/") != p {
+			continue
 		}
+		sep := -1
+		for i, f := range fields {
+			if f == "-" {
+				sep = i
+				break
+			}
+		}
+		if sep < 0 || sep+2 >= len(fields) {
+			return "", "", false
+		}
+		return octalUnescape(fields[sep+1]), octalUnescape(fields[sep+2]), true
 	}
-	return false
+	return "", "", false
+}
+
+func isTianyiMountEntry(fstype, source string) bool {
+	return fstype == fuseFSType && source == fuseMountSource
+}
+
+// isMountPoint 判断目录是否已经是一个挂载点
+func isMountPoint(p string) bool {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	_, _, found := mountInfoFor(string(data), p)
+	return found
+}
+
+// isTianyiMount 判断挂载点是否是本应用创建的 FUSE 挂载。
+// 只有这种情况才允许在挂载前或清理时自动卸载。
+func isTianyiMount(p string) bool {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	fstype, source, found := mountInfoFor(string(data), p)
+	return found && isTianyiMountEntry(fstype, source)
 }

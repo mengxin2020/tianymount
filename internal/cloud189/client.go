@@ -478,8 +478,12 @@ func (c *Client) Logout() error {
 	return err
 }
 
-// SetWebDAVCredentials 更新 WebDAV 访问凭据
+// SetWebDAVCredentials 更新 WebDAV 访问凭据。
+// 用户名非空而密码为空会让“已启用认证”形同虚设，直接拒绝。
 func (c *Client) SetWebDAVCredentials(user, pass string) error {
+	if user != "" && pass == "" {
+		return errors.New("启用 WebDAV 认证时密码不能为空；如需关闭认证请清空用户名")
+	}
 	c.mu.Lock()
 	c.cfg.WebDAVUser, c.cfg.WebDAVPass = user, pass
 	err := c.cfg.Save()
@@ -597,15 +601,15 @@ func (c *Client) SetFuseSettings(mountPoint string, allowOther, auto bool) error
 }
 
 // FamilyFuseSettings 家庭云独立挂载配置
-func (c *Client) FamilyFuseSettings() (mountPoint string, allowOther bool) {
+func (c *Client) FamilyFuseSettings() (mountPoint string, allowOther, auto bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther
+	return c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther, c.cfg.FamilyFuseAuto
 }
 
-func (c *Client) SetFamilyFuseSettings(mountPoint string, allowOther bool) error {
+func (c *Client) SetFamilyFuseSettings(mountPoint string, allowOther, auto bool) error {
 	c.mu.Lock()
-	c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther = mountPoint, allowOther
+	c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther, c.cfg.FamilyFuseAuto = mountPoint, allowOther, auto
 	err := c.cfg.Save()
 	c.mu.Unlock()
 	return err
