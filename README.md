@@ -42,6 +42,10 @@
 
 管理页地址：`http://<NAS IP>:8055/_admin`。
 
+## 在线更新
+
+管理页「设置 → 在线更新」会从 GitHub Releases 检查最新版本，并下载当前架构的 FPK。更新会校验 FPK 大小、SHA-256（若 Release 提供）、manifest 版本、`app.tgz` MD5，以及解出程序的 ELF 架构，然后原子替换当前程序；FPK 安装会自动重启服务，直接运行二进制的部署需手动重启。Releases 仅提供 FPK，不再提供原始 Linux 二进制。
+
 ## 命令行使用
 
 二进制可直接运行，不依赖 FPK：
@@ -63,7 +67,7 @@
 ./tianyi-mount-linux-arm64 version
 ```
 
-FUSE 挂载默认开启 `allow_other`，并放开目录/文件权限，以便飞牛文件管理器以普通用户身份读写。
+FUSE 的 `allow_other` 按管理页配置生效，默认关闭。需要飞牛文件管理器以普通用户身份读写时，请在挂载时勾选「允许其他用户访问」，并确保系统已开启 `user_allow_other`。
 
 ### 关于飞牛应用中心的文件授权
 

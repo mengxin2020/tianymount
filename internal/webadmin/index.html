@@ -443,6 +443,16 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       </form>
     </div>
 
+    <div class="card" id="updateCard">
+      <div class="card-head"><h2>在线更新</h2><span class="hint" id="updateState">未检查</span></div>
+      <div class="kv" id="updateInfo"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn ghost sm" id="btnCheckUpdate" type="button">检查更新</button>
+        <button class="btn sm" id="btnDoUpdate" type="button" hidden>立即更新</button>
+      </div>
+      <p class="hint" style="margin:0">更新将从 GitHub Releases 下载当前架构的 FPK，校验后提取程序；FPK 环境会自动重启服务。</p>
+    </div>
+
     <div class="card">
       <div class="card-head"><h2>运行信息</h2></div>
       <div class="kv" id="settingsInfo"></div>

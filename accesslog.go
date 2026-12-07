@@ -52,6 +52,8 @@ var adminOpNames = map[string]string{
 	"/_admin/api/fuse/mount":     "FUSE 挂载",
 	"/_admin/api/fuse/unmount":   "FUSE 卸载",
 	"/_admin/api/refresh":        "刷新登录态",
+	"/_admin/api/update/check":   "检查更新",
+	"/_admin/api/update":         "在线更新",
 }
 
 // 高频轮询 / 纯查询类 GET 不单独记一行，避免日志被刷屏；出错时仍会记录

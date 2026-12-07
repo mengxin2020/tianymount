@@ -98,7 +98,7 @@
     $$('.tab-panel').forEach(function (p) { p.hidden = p.id !== 'tab-' + name; });
     if (name === 'overview' && state.loggedIn) loadQuota();
     if (name === 'files') { if (state.loggedIn) loadList(); loadFuse(); }
-    if (name === 'settings') loadSettings();
+    if (name === 'settings') { loadSettings(); checkUpdate(false); }
     if (name === 'logs') loadLogs();
   }
   $$('.tab').forEach(function (b) {
@@ -789,6 +789,51 @@
       $('#settingsInfo').innerHTML = '<div class="err">' + esc(e.message) + '</div>';
     });
   }
+
+  var currentUpdate = null;
+  function renderUpdate(d) {
+    currentUpdate = d;
+    $('#updateInfo').innerHTML =
+      '<div><span>当前版本</span><code>' + esc(d.current_version || '—') + '</code></div>'
+      + '<div><span>最新版本</span><code>' + esc(d.latest_version || '—') + '</code></div>'
+      + '<div><span>发布时间</span><code>' + esc(d.published_at || '—') + '</code></div>'
+      + '<div><span>更新资产</span><code>' + esc(d.asset || '—') + '</code></div>';
+    $('#updateState').textContent = d.update_available ? ('可更新到 ' + d.latest_version) : '已是最新版本';
+    $('#btnDoUpdate').hidden = !d.update_available;
+    $('#btnDoUpdate').textContent = '更新到 ' + (d.latest_version || '最新版本');
+  }
+
+  function checkUpdate(force) {
+    var btn = $('#btnCheckUpdate');
+    if (!btn) return;
+    btn.disabled = true;
+    $('#updateState').textContent = '检查中…';
+    api('/_admin/api/update/check' + (force ? '?force=1' : '')).then(function (d) {
+      renderUpdate(d);
+      if (force) toast(d.update_available ? ('发现新版本 ' + d.latest_version) : '已是最新版本');
+    }).catch(function (e) {
+      $('#updateState').textContent = '检查失败';
+      $('#updateInfo').innerHTML = '<div class="err">' + esc(e.message) + '</div>';
+    }).then(function () { btn.disabled = false; });
+  }
+
+  $('#btnCheckUpdate').addEventListener('click', function () { checkUpdate(true); });
+  $('#btnDoUpdate').addEventListener('click', function () {
+    if (!currentUpdate || !currentUpdate.update_available) return;
+    if (!confirm('确定更新到 ' + currentUpdate.latest_version + '？更新期间服务会短暂中断。')) return;
+    var btn = this;
+    btn.disabled = true;
+    $('#updateState').textContent = '更新中…';
+    post('/_admin/api/update', { version: currentUpdate.latest_version }).then(function (d) {
+      toast(d.message || '更新完成');
+      $('#updateState').textContent = d.restart_scheduled ? '正在重启' : '更新完成';
+      if (d.restart_scheduled) setTimeout(function () { location.reload(); }, 6000);
+      else checkUpdate(true);
+    }).catch(function (e) {
+      toast(e.message, true);
+      $('#updateState').textContent = '更新失败';
+    }).then(function () { btn.disabled = false; });
+  });
 
   $('#formDav').addEventListener('submit', function (ev) {
     ev.preventDefault();

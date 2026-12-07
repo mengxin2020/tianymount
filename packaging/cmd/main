@@ -38,6 +38,10 @@ case "${1:-}" in
         ty_status || ty_fail "启动失败，日志：${TY_LOG}"
         exit 0
         ;;
+    restart)
+        "${SELF_DIR}/main" stop
+        "${SELF_DIR}/main" start
+        ;;
     stop)
         if [ -f "${TY_PID}" ]; then
             pid="$(head -n1 "${TY_PID}" | tr -d '[:space:]')"

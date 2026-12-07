@@ -217,6 +217,8 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("/_admin/api/fuse/mount", a.guard(postOnly(a.apiFuseMount)))
 	mux.HandleFunc("/_admin/api/fuse/unmount", a.guard(postOnly(a.apiFuseUnmount)))
 	mux.HandleFunc("/_admin/api/refresh", a.guard(postOnly(a.apiRefresh)))
+	mux.HandleFunc("/_admin/api/update/check", a.guard(a.apiUpdateCheck))
+	mux.HandleFunc("/_admin/api/update", a.guard(postOnly(a.apiUpdate)))
 	return mux
 }
 
