@@ -907,7 +907,7 @@ type AuthFunc func(user, pass string) (ok bool, required bool)
 func NewHandler(fs webdav.FileSystem, auth AuthFunc) http.Handler {
 	h := &webdav.Handler{
 		FileSystem: fs,
-		LockSystem: webdav.NewMemLS(),
+		LockSystem: permissiveLockSystem{},
 		Logger: func(r *http.Request, err error) {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[webdav] %s %s: %v\n", r.Method, r.URL.Path, err)
@@ -927,4 +927,26 @@ func NewHandler(fs webdav.FileSystem, auth AuthFunc) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// permissiveLockSystem 忽略 WebDAV 锁令牌，始终允许请求。
+// 飞牛文件管理器会在客户端侧保留锁令牌，而服务端重启后内存锁全部丢失，
+// 使用 NewMemLS 会让每次请求先返回 423，客户端重试后才发送 0 字节临时文件，
+// 最终导致上传失败。这里不实现互斥锁，依赖客户端自身的顺序请求即可。
+type permissiveLockSystem struct{}
+
+func (permissiveLockSystem) Confirm(now time.Time, name0, name1 string, conditions ...webdav.Condition) (func(), error) {
+	return func() {}, nil
+}
+
+func (permissiveLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
+	return "opaquelocktoken:tianyi-permissive", nil
+}
+
+func (permissiveLockSystem) Refresh(now time.Time, token string, duration time.Duration) (webdav.LockDetails, error) {
+	return webdav.LockDetails{}, nil
+}
+
+func (permissiveLockSystem) Unlock(now time.Time, token string) error {
+	return nil
 }
