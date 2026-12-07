@@ -805,7 +805,7 @@
 
   function checkUpdate(force) {
     var btn = $('#btnCheckUpdate');
-    if (!btn) return;
+    if (!state.loggedIn || !btn) return;
     btn.disabled = true;
     $('#updateState').textContent = '检查中…';
     api('/_admin/api/update/check' + (force ? '?force=1' : '')).then(function (d) {

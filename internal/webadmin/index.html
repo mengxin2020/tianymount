@@ -57,7 +57,6 @@ main{max-width:1120px;margin:0 auto;padding:0 22px 40px}
   border:1px solid rgba(230,235,243,.9);margin-bottom:16px;
 }
 .grid .card{margin-bottom:0}
-.grid + .card{margin-top:16px}
 .card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
 .card-head h2{font-size:15px;margin:0;font-weight:600}
 .hint{font-size:12px;color:var(--muted);margin:8px 0 0}
@@ -442,21 +441,21 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
         </div>
         <p class="hint">打开本页面只需输入密码，不需要账号。管理端不允许关闭密码保护；忘记密码可 SSH 到 NAS 编辑配置文件中的 admin_pass 字段。</p>
       </form>
-    </div>
 
-    <div class="card" id="updateCard">
-      <div class="card-head"><h2>在线更新</h2><span class="hint" id="updateState">未检查</span></div>
-      <div class="kv" id="updateInfo"></div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn ghost sm" id="btnCheckUpdate" type="button">检查更新</button>
-        <button class="btn sm" id="btnDoUpdate" type="button" hidden>立即更新</button>
+      <div class="card" id="updateCard">
+        <div class="card-head"><h2>在线更新</h2><span class="hint" id="updateState">未检查</span></div>
+        <div class="kv" id="updateInfo"></div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn ghost sm" id="btnCheckUpdate" type="button">检查更新</button>
+          <button class="btn sm" id="btnDoUpdate" type="button" hidden>立即更新</button>
+        </div>
+        <p class="hint" style="margin:0">更新将从 GitHub Releases 下载当前架构的 FPK，校验后提取程序；FPK 环境会自动重启服务。</p>
       </div>
-      <p class="hint" style="margin:0">更新将从 GitHub Releases 下载当前架构的 FPK，校验后提取程序；FPK 环境会自动重启服务。</p>
-    </div>
 
-    <div class="card">
-      <div class="card-head"><h2>运行信息</h2></div>
-      <div class="kv" id="settingsInfo"></div>
+      <div class="card">
+        <div class="card-head"><h2>运行信息</h2></div>
+        <div class="kv" id="settingsInfo"></div>
+      </div>
     </div>
   </section>
 
