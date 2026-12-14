@@ -135,12 +135,16 @@ func TestFindAppCenterCLI(t *testing.T) {
 	}
 }
 
-func TestReinstallFPKReportsFailure(t *testing.T) {
-	err := reinstallFPK("tianyi-nonexistent-appcenter-cli-for-test", "/tmp/test.fpk")
-	if err == nil {
-		t.Fatal("expected reinstall failure")
+func TestReinstallFPKRequiresCLI(t *testing.T) {
+	if err := reinstallFPK("", "/tmp/test.fpk"); err == nil {
+		t.Fatal("expected failure without appcenter-cli")
 	}
-	if !strings.Contains(err.Error(), "install-fpk") {
-		t.Fatalf("error should mention install-fpk: %v", err)
+}
+
+func TestReinstallScriptCoversUpgradeSteps(t *testing.T) {
+	for _, step := range []string{"uninstall", "install-fpk", " -e ", "start", "backup", "restore"} {
+		if !strings.Contains(reinstallScript, step) {
+			t.Errorf("reinstall script is missing step %q", step)
+		}
 	}
 }

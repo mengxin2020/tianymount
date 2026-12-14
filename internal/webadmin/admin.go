@@ -246,9 +246,10 @@ func checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 			remoteIsLocal = true
 		}
-	} else if r.RemoteAddr == "@" || strings.HasPrefix(r.RemoteAddr, "/") {
-		// 飞牛统一网关通过 Unix Socket 转发，Host 可能被网关改写；
-		// 请求只能来自本机网关进程，按本机代理处理。
+	} else {
+		// 飞牛统一网关通过 Unix Socket 转发，RemoteAddr 可能是 "@"、
+		// "@abstract" 或 socket 文件路径；不是 host:port 即视为本机网关。
+		// Host 由网关改写，按本机代理处理，但仍要求 X-Requested-With。
 		remoteIsLocal = true
 	}
 	for _, header := range []string{"Origin", "Referer"} {

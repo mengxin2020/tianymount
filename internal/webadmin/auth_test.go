@@ -195,3 +195,47 @@ func TestWebDAVRejectsEmptyPasswordWhenUserSet(t *testing.T) {
 		t.Fatalf("empty WebDAV password accepted: ok=%v required=%v", ok, required)
 	}
 }
+
+func TestAdminAllowsGatewaySocketOrigin(t *testing.T) {
+	// 飞牛统一网关经 Unix Socket 转发，Origin 是 NAS 域名而非 r.Host。
+	a := newTestAdmin(t, "strong-pass")
+	body, _ := json.Marshal(map[string]string{"password": "strong-pass"})
+	for _, remote := range []string{"@", "@fnos-gateway", "/var/apps/tianymount/target/app.sock"} {
+		req := httptest.NewRequest(http.MethodPost, "http://unix/_admin/api/auth", bytes.NewReader(body))
+		req.Header.Set("X-Requested-With", "tianyi-admin")
+		req.Header.Set("Origin", "https://nas.example.com")
+		req.RemoteAddr = remote
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("remote %q status = %d, want 200; body=%s", remote, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAdminClientIPPrefersSocketForwardedHeader(t *testing.T) {
+	cases := []struct {
+		remote string
+		xff    string
+		real   string
+		want   string
+	}{
+		{"203.0.113.9:1234", "9.9.9.9", "", "203.0.113.9"}, // TCP 不信任转发头
+		{"@", "9.9.9.9, 10.0.0.1", "", "9.9.9.9"},
+		{"@", "", "10.0.0.2", "10.0.0.2"},
+		{"@", "not-an-ip", "", "@"},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/_admin/api/status", nil)
+		req.RemoteAddr = tc.remote
+		if tc.xff != "" {
+			req.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if tc.real != "" {
+			req.Header.Set("X-Real-IP", tc.real)
+		}
+		if got := adminClientIP(req); got != tc.want {
+			t.Errorf("remote=%q xff=%q => %q, want %q", tc.remote, tc.xff, got, tc.want)
+		}
+	}
+}

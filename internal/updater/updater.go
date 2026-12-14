@@ -6,7 +6,6 @@ package updater
 
 import (
 	"archive/tar"
-	"context"
 	"bytes"
 	"compress/gzip"
 	"crypto/md5"
@@ -383,10 +382,10 @@ func Apply(target string) (Result, error) {
 		fpkKept = true
 		go func() {
 			time.Sleep(500 * time.Millisecond) // 先让更新响应返回给浏览器
+			// 重装脚本在独立进程里使用更新包，这里不能提前删除。
 			if err := reinstallFPK(cli, fpkName); err != nil {
-				fmt.Fprintln(os.Stderr, "[update] 重装 FPK 失败:", err)
+				fmt.Fprintln(os.Stderr, "[update] 启动 FPK 重装失败:", err)
 			}
-			_ = os.Remove(fpkName)
 		}()
 		result.RestartScheduled = true
 		result.Message = "已验证更新包，正在按飞牛统一网关模式重新安装 FPK 并重启服务"
@@ -430,7 +429,7 @@ func findAppCenterCLI() string {
 	if p, err := lookPath("appcenter-cli"); err == nil && p != "" {
 		return p
 	}
-	for _, p := range []string{"/usr/bin/appcenter-cli", "/usr/local/bin/appcenter-cli", "/bin/appcenter-cli"} {
+	for _, p := range []string{"/usr/trim/bin/appcenter-cli", "/usr/bin/appcenter-cli", "/usr/local/bin/appcenter-cli", "/bin/appcenter-cli"} {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
@@ -438,14 +437,94 @@ func findAppCenterCLI() string {
 	return ""
 }
 
-// reinstallFPK 用最新版 FPK 完整重装应用，刷新网关入口、生命周期脚本与 manifest。
+// reinstallScript 用独立脚本完成重装。本机 appcenter-cli 的 install-fpk 对
+// 已安装应用只会返回 "Application [...] is installed."，必须先卸载；卸载会
+// 停止当前进程，所以重装流程放到独立进程，脚本自身先复制备份再执行。
+const reinstallScript = `#!/bin/bash
+set -uo pipefail
+FPK="$1"
+APP=tianymount
+CLI="${TM_CLI:-/usr/trim/bin/appcenter-cli}"
+LOG="${TIANYI_LOG:-/tmp/tianymount.log}"
+DATA_DIR="${TM_DATA_DIR:-}"
+CONF_DIR="${TM_CONF_DIR:-}"
+STAMP="$(date +%Y%m%d%H%M%S)"
+BACKUP="/tmp/${APP}-update-backup-${STAMP}"
+ENV_FILE="/tmp/${APP}-update-env-${STAMP}"
+log() { printf '%s [reinstall] %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null || true; }
+
+log "start: ${FPK}"
+mkdir -p "$BACKUP" || exit 1
+if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
+    cp -a "$DATA_DIR" "$BACKUP/data" && log "backup data dir"
+fi
+if [ -n "$CONF_DIR" ] && [ -d "$CONF_DIR" ]; then
+    cp -a "$CONF_DIR" "$BACKUP/conf" && log "backup conf dir"
+fi
+# 向导字段留空，config_callback 会从恢复的 webdav.conf 保留原凭据
+printf 'wizard_webdav_user=\nwizard_webdav_pass=\nwizard_admin_pass=\n' > "$ENV_FILE"
+
+"$CLI" manual-install enable >> "$LOG" 2>&1 </dev/null || log "manual-install enable failed (ignored)"
+log "uninstall ${APP}"
+"$CLI" uninstall "$APP" >> "$LOG" 2>&1 </dev/null
+# 卸载可能删除 @appdata；安装前恢复，确保安装回调能读到旧配置
+if [ -n "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ] && [ -d "$BACKUP/data" ]; then
+    mkdir -p "$DATA_DIR" && cp -a "$BACKUP/data/." "$DATA_DIR/" && log "restore data dir before install"
+fi
+if [ -n "$CONF_DIR" ] && [ ! -d "$CONF_DIR" ] && [ -d "$BACKUP/conf" ]; then
+    mkdir -p "$CONF_DIR" && cp -a "$BACKUP/conf/." "$CONF_DIR/" && log "restore conf dir before install"
+fi
+
+log "install-fpk ${FPK}"
+"$CLI" install-fpk "$FPK" -e "$ENV_FILE" >> "$LOG" 2>&1 </dev/null
+rc=$?
+if [ $rc -eq 0 ]; then
+    log "start ${APP}"
+    "$CLI" start "$APP" >> "$LOG" 2>&1 </dev/null
+    rc=$?
+fi
+if [ $rc -eq 0 ]; then
+    rm -f "$FPK"
+fi
+log "done rc=${rc} backup=${BACKUP}"
+exit $rc
+`
+
+// reinstallFPK 启动独立重装进程。返回成功只表示脚本已启动，
+// 后续进度与失败原因写入应用日志（重装会停掉当前进程）。
 func reinstallFPK(cli, fpk string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, "install-fpk", fpk)
-	out, err := cmd.CombinedOutput()
+	if cli == "" {
+		return errors.New("未找到 appcenter-cli")
+	}
+	script, err := os.CreateTemp(os.TempDir(), ".tianyi-reinstall-*.sh")
 	if err != nil {
-		return fmt.Errorf("appcenter-cli install-fpk 失败: %w: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	scriptName := script.Name()
+	if _, err := script.WriteString(reinstallScript); err != nil {
+		_ = script.Close()
+		_ = os.Remove(scriptName)
+		return err
+	}
+	if err := script.Chmod(0o700); err != nil {
+		_ = script.Close()
+		_ = os.Remove(scriptName)
+		return err
+	}
+	if err := script.Close(); err != nil {
+		_ = os.Remove(scriptName)
+		return err
+	}
+	cmd := exec.Command("/bin/bash", scriptName, fpk)
+	cmd.Env = append(os.Environ(),
+		"TM_CLI="+cli,
+		"TM_DATA_DIR="+os.Getenv("TRIM_PKGVAR"),
+		"TM_CONF_DIR="+os.Getenv("TRIM_PKGETC"),
+		"TIANYI_LOG="+os.Getenv("TIANYI_LOG"),
+	)
+	if err := cmd.Start(); err != nil {
+		_ = os.Remove(scriptName)
+		return fmt.Errorf("启动 FPK 重装失败: %w", err)
 	}
 	return nil
 }

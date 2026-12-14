@@ -23,10 +23,24 @@ const (
 	loginFailureMaxIPs = 1000
 )
 
-// adminClientIP 只取 RemoteAddr，不使用可伪造的 X-Forwarded-For。
+// adminClientIP 取 RemoteAddr。TCP 部署下不使用可伪造的 X-Forwarded-For；
+// Unix Socket（飞牛统一网关）下所有请求 RemoteAddr 都是 "@"，此时才信任
+// 本机网关注入的转发头，避免所有用户共用一个登录失败限流桶。
 func adminClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
+		for _, header := range []string{"X-Forwarded-For", "X-Real-IP"} {
+			value := strings.TrimSpace(r.Header.Get(header))
+			if value == "" {
+				continue
+			}
+			if i := strings.IndexByte(value, ','); i >= 0 {
+				value = strings.TrimSpace(value[:i])
+			}
+			if net.ParseIP(value) != nil {
+				return value
+			}
+		}
 		host = r.RemoteAddr
 	}
 	return strings.Trim(host, "[]")
