@@ -23,9 +23,18 @@
 
 安装包只携带对应架构的二进制。FPK 生命周期脚本会按 `uname -m` 选择正确的程序。
 
+## 下载
+
+当前版本：**1.0.3**
+
+- [GitHub Releases（v1.0.3）](https://github.com/mengxin2020/tianymount/releases/tag/v1.0.3)
+- [备用下载页](https://tianymount-fpk-download.app.workbuddy.host/?sharecode=KDNK3KAGUY)
+
+两个安装包均在 Release 页面提供 SHA-256 校验值，下载后建议核对。
+
 ## 安装
 
-1. 从 [Releases](https://github.com/mengxin2020/tianymount/releases) 下载与设备架构匹配的 FPK。
+1. 从 [Releases](https://github.com/mengxin2020/tianymount/releases) 下载与设备架构匹配的 1.0.3 FPK（`tianymount_1.0.3_x86.fpk` 或 `tianymount_1.0.3_arm.fpk`）。
 2. 在飞牛 NAS 的「应用中心」中选择「手动安装应用」，上传 FPK。
 3. 安装后打开桌面图标进入管理页（`https://<NAS 地址>/app/tianymount/`），使用天翼云盘 App 扫码登录。
 4. 在飞牛「文件管理 → 添加远程存储 → WebDAV」中填写：
