@@ -1,24 +1,28 @@
 #!/bin/bash
 # tianymount App Center 生命周期：start / stop / status
-# 8055 = 网页管理端，5255 = WebDAV
+# 管理端通过飞牛统一网关访问：/app/tianymount -> ${TRIM_APPDEST}/app.sock
+# WebDAV 仍监听独立 TCP 端口，供飞牛文件管理等客户端直连。
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
 
-ADMIN_PORT="${TRIM_SERVICE_PORT:-8055}"
-DAV_PORT="5255"
+GATEWAY_PREFIX="/app/tianymount"
+APP_TARGET="${TRIM_APPDEST:-${APP_ROOT}/target}"
+SOCKET_PATH="${APP_TARGET}/app.sock"
+DAV_PORT="${TRIM_SERVICE_PORT:-5255}"
 CONF="${TRIM_PKGETC:-/tmp}/webdav.conf"
 [ -r "${CONF}" ] && . "${CONF}"
-ADMIN_PORT="${ADMIN_PORT:-8055}"
 DAV_PORT="${DAV_PORT:-5255}"
 
 case "${1:-}" in
     start)
         [ -n "${TY_BIN}" ] || ty_fail "找不到应用二进制，请卸载后重新安装"
         if ty_status; then exit 0; fi
-        mkdir -p "${TRIM_PKGVAR:-/tmp}" "${TRIM_PKGTMP:-/tmp}"
-        ARGS=(webdav -addr ":${ADMIN_PORT}" -dav-addr ":${DAV_PORT}")
-        LOG_ARGS=("webdav" "-addr" ":${ADMIN_PORT}" "-dav-addr" ":${DAV_PORT}")
+        mkdir -p "$(dirname "${SOCKET_PATH}")" "${TRIM_PKGVAR:-/tmp}" "${TRIM_PKGTMP:-/tmp}" 2>/dev/null || true
+        # 残留 Socket 会导致 listen 失败，网关侧表现为 502。
+        rm -f "${SOCKET_PATH}" 2>/dev/null || true
+        ARGS=(webdav -socket "${SOCKET_PATH}" -gateway-prefix "${GATEWAY_PREFIX}" -dav-addr ":${DAV_PORT}")
+        LOG_ARGS=("webdav" "-socket" "${SOCKET_PATH}" "-gateway-prefix" "${GATEWAY_PREFIX}" "-dav-addr" ":${DAV_PORT}")
         if [ -n "${WEBDAV_USER:-}" ]; then
             ARGS+=(-user "${WEBDAV_USER}")
             LOG_ARGS+=(-user "${WEBDAV_USER}")
@@ -34,7 +38,14 @@ case "${1:-}" in
         TIANYI_ADMIN_PASS="${ADMIN_PASS:-}" \
         nohup "${TY_BIN}" "${ARGS[@]}" >> "${TY_LOG}" 2>&1 &
         printf "%s" "$!" > "${TY_PID}"
-        sleep 2
+        # 等 Socket 真正就绪再上报启动成功，避免应用中心误判。
+        c=0
+        while [ ! -S "${SOCKET_PATH}" ] && [ ${c} -lt 15 ]; do sleep 1; c=$((c+1)); done
+        if [ ! -S "${SOCKET_PATH}" ]; then
+            ty_fail "启动失败：网关 Socket 未就绪，日志：${TY_LOG}"
+        fi
+        # 网关工作进程可能与应用不是同一用户；二进制已按 0666 设置，这里兜底。
+        chmod 666 "${SOCKET_PATH}" 2>/dev/null || true
         ty_status || ty_fail "启动失败，日志：${TY_LOG}"
         exit 0
         ;;
@@ -52,10 +63,11 @@ case "${1:-}" in
             fi
             rm -f "${TY_PID}"
         fi
+        rm -f "${SOCKET_PATH}" 2>/dev/null || true
         exit 0
         ;;
     status)
-        if ty_status; then exit 0; else exit 3; fi
+        if ty_status && [ -S "${SOCKET_PATH}" ]; then exit 0; else exit 3; fi
         ;;
     *) exit 1 ;;
 esac

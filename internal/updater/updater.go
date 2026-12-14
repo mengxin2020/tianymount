@@ -6,6 +6,7 @@ package updater
 
 import (
 	"archive/tar"
+	"context"
 	"bytes"
 	"compress/gzip"
 	"crypto/md5"
@@ -294,12 +295,20 @@ func Apply(target string) (Result, error) {
 		return Result{}, err
 	}
 
-	fpk, err := os.CreateTemp(filepath.Dir(exe), ".tianyi-update-fpk-*")
+	// 重装 FPK 时应用中心会重写 target 目录，更新包要放在系统临时目录，
+	// 避免安装过程中还没读取就被清掉。
+	fpk, err := os.CreateTemp(os.TempDir(), ".tianyi-update-fpk-*")
 	if err != nil {
 		return Result{}, err
 	}
 	fpkName := fpk.Name()
-	defer os.Remove(fpkName)
+	// 完整重装路径会把 FPK 交给 appcenter-cli，临时文件由重装协程负责清理。
+	fpkKept := false
+	defer func() {
+		if !fpkKept {
+			_ = os.Remove(fpkName)
+		}
+	}()
 
 	hasher := sha256.New()
 	client := &http.Client{Transport: newStreamTransport()}
@@ -362,6 +371,29 @@ func Apply(target string) (Result, error) {
 		return Result{}, err
 	}
 
+	result := Result{
+		Version: NormalizeVersion(release.TagName),
+		Asset:   asset.Name,
+	}
+
+	// FPK 安装布局：交给应用中心完整重装，确保生命周期脚本、ui/config 里的
+	// 网关入口与 manifest 一起更新。仅替换二进制会让旧的端口模式脚本继续生效，
+	// 桌面图标也不会切到 /app/tianymount。
+	if cli := findAppCenterCLI(); cli != "" {
+		fpkKept = true
+		go func() {
+			time.Sleep(500 * time.Millisecond) // 先让更新响应返回给浏览器
+			if err := reinstallFPK(cli, fpkName); err != nil {
+				fmt.Fprintln(os.Stderr, "[update] 重装 FPK 失败:", err)
+			}
+			_ = os.Remove(fpkName)
+		}()
+		result.RestartScheduled = true
+		result.Message = "已验证更新包，正在按飞牛统一网关模式重新安装 FPK 并重启服务"
+		return result, nil
+	}
+
+	// 直接运行二进制的部署：没有应用中心可用，沿用替换程序 + 重启脚本。
 	backup := exe + ".bak"
 	_ = os.Remove(backup)
 	if err := os.Rename(exe, backup); err != nil {
@@ -371,12 +403,7 @@ func Apply(target string) (Result, error) {
 		_ = os.Rename(backup, exe)
 		return Result{}, fmt.Errorf("替换程序失败: %w", err)
 	}
-
-	result := Result{
-		Version: NormalizeVersion(release.TagName),
-		Asset:   asset.Name,
-		Message: "更新包已替换，重启后生效",
-	}
+	result.Message = "更新包已替换，重启后生效"
 	if script := findRestartScript(exe); script != "" {
 		go func() {
 			time.Sleep(500 * time.Millisecond)
@@ -388,7 +415,39 @@ func Apply(target string) (Result, error) {
 		result.RestartScheduled = true
 		result.Message = "更新包已替换，正在自动重启服务"
 	}
+	if os.Getenv("TRIM_APPDEST") != "" {
+		// 没有 appcenter-cli 时无法刷新网关入口，明确告知而不是让用户以为已切换。
+		result.Message += "；未找到 appcenter-cli，网关入口未更新，请在应用中心手动重新安装 FPK"
+	}
 	return result, nil
+}
+
+// lookPath 可被测试替换，用于模拟设备上是否存在 appcenter-cli。
+var lookPath = exec.LookPath
+
+// findAppCenterCLI 查找飞牛应用中心命令行工具。
+func findAppCenterCLI() string {
+	if p, err := lookPath("appcenter-cli"); err == nil && p != "" {
+		return p
+	}
+	for _, p := range []string{"/usr/bin/appcenter-cli", "/usr/local/bin/appcenter-cli", "/bin/appcenter-cli"} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// reinstallFPK 用最新版 FPK 完整重装应用，刷新网关入口、生命周期脚本与 manifest。
+func reinstallFPK(cli, fpk string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cli, "install-fpk", fpk)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("appcenter-cli install-fpk 失败: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func newStreamTransport() *http.Transport {

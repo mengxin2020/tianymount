@@ -43,6 +43,7 @@ type Admin struct {
 	version        string
 	started        time.Time
 	logFile        string
+	basePath       string // 飞牛统一网关前缀；为空表示直连端口模式
 	fuse           FuseController
 	onRootChange   func(root string, readOnly bool)
 	onFamilyChange func(enabled bool)
@@ -159,6 +160,10 @@ func New(c *cloud189.Client, version string) *Admin {
 // SetLogFile 设置日志文件路径，供“日志”页查看
 func (a *Admin) SetLogFile(p string) { a.logFile = p }
 
+// SetBasePath 设置飞牛统一网关前缀（如 /app/tianymount）。
+// 网关模式下浏览器看到的是 /app/<应用名>/...，页面里的 /_admin 请求必须带前缀。
+func (a *Admin) SetBasePath(p string) { a.basePath = strings.TrimRight(p, "/") }
+
 // SetFuse 注入 FUSE 挂载控制器
 func (a *Admin) SetFuse(f FuseController) { a.fuse = f }
 
@@ -241,6 +246,10 @@ func checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 			remoteIsLocal = true
 		}
+	} else if r.RemoteAddr == "@" || strings.HasPrefix(r.RemoteAddr, "/") {
+		// 飞牛统一网关通过 Unix Socket 转发，Host 可能被网关改写；
+		// 请求只能来自本机网关进程，按本机代理处理。
+		remoteIsLocal = true
 	}
 	for _, header := range []string{"Origin", "Referer"} {
 		value := r.Header.Get(header)
@@ -323,8 +332,20 @@ func serveFavicon(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(faviconPNG)
 }
 
-func renderIndexHTML() []byte {
-	return bytes.Replace(indexHTML, []byte("<!--APP_JS-->"), append([]byte("<script>\n"), append(appJS, []byte("\n</script>")...)...), 1)
+// withBasePath 给页面与脚本里的绝对路径补上网关前缀。
+// 前端所有请求都走 /_admin/...，统一在这里改写，避免散落在几百行 JS 里。
+func (a *Admin) withBasePath(data []byte) []byte {
+	if a.basePath == "" {
+		return data
+	}
+	out := bytes.ReplaceAll(data, []byte("/_admin"), []byte(a.basePath+"/_admin"))
+	return bytes.ReplaceAll(out, []byte("/favicon.ico"), []byte(a.basePath+"/favicon.ico"))
+}
+
+func (a *Admin) renderIndexHTML() []byte {
+	js := a.withBasePath(appJS)
+	html := a.withBasePath(indexHTML)
+	return bytes.Replace(html, []byte("<!--APP_JS-->"), append([]byte("<script>\n"), append(js, []byte("\n</script>")...)...), 1)
 }
 
 func (a *Admin) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -337,10 +358,10 @@ func (a *Admin) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if !a.checkAdmin(r) {
-		_, _ = w.Write(loginHTML)
+		_, _ = w.Write(a.withBasePath(loginHTML))
 		return
 	}
-	_, _ = w.Write(renderIndexHTML())
+	_, _ = w.Write(a.renderIndexHTML())
 }
 
 // Wrap 把管理界面挂载到现有 handler 前面

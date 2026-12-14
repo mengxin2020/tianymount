@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -57,6 +58,8 @@ func usage() {
   tianyi-mount login                          扫码登录（推荐）
   tianyi-mount login -username X -password Y  账号密码登录
   tianyi-mount webdav                         启动服务（8055 管理端 / 5255 WebDAV）
+  tianyi-mount webdav -socket /var/apps/tianymount/target/app.sock \
+      -gateway-prefix /app/tianymount         飞牛统一网关模式（管理端走 Socket）
   tianyi-mount fuse -mount /mnt/tianyi        挂载为本地目录（需 FUSE 权限）
   tianyi-mount ls [path]                      列出目录内容
 
@@ -66,7 +69,9 @@ func usage() {
   TIANYI_USER      WebDAV 用户名
   TIANYI_PASS      WebDAV 密码
   TIANYI_ADMIN_PASS 管理端密码（仅首次写入配置）
-  TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）`)
+  TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）
+  SOCKET_PATH      Unix Socket 路径（等同 -socket，飞牛应用中心注入）
+  GATEWAY_PREFIX   网关前缀（等同 -gateway-prefix，默认 /app/tianymount）`)
 }
 
 func newClient() *cloud189.Client {
@@ -176,7 +181,16 @@ func webdavCmd(args []string) {
 	davAddr := fs.String("dav-addr", ":5255", "WebDAV 监听地址")
 	user := fs.String("user", os.Getenv("TIANYI_USER"), "WebDAV 用户名（可选）")
 	pass := fs.String("pass", os.Getenv("TIANYI_PASS"), "WebDAV 密码（可选）")
+	socketPath := fs.String("socket", os.Getenv("SOCKET_PATH"), "管理端 Unix Socket 路径（飞牛统一网关模式；留空则监听 TCP 端口）")
+	gatewayPrefix := fs.String("gateway-prefix", envDefault(os.Getenv("GATEWAY_PREFIX"), "/app/tianymount"), "飞牛统一网关前缀")
 	_ = fs.Parse(args)
+
+	// 网关模式：管理端不再占用 TCP 端口，改由飞牛网关转发到 Unix Socket。
+	// WebDAV 仍监听 TCP，供飞牛文件管理等 WebDAV 客户端直连。
+	gatewayBase := ""
+	if *socketPath != "" {
+		gatewayBase = normalizeGatewayPrefix(*gatewayPrefix)
+	}
 
 	c := newClient()
 	ensureAdminPassword(c)
@@ -251,6 +265,7 @@ func webdavCmd(args []string) {
 	var rootMu sync.Mutex
 	lastRoot := initRoot
 	adminSrv := webadmin.New(c, version)
+	adminSrv.SetBasePath(gatewayBase)
 	if p := os.Getenv("TIANYI_LOG"); p != "" {
 		adminSrv.SetLogFile(p)
 	}
@@ -338,10 +353,41 @@ func webdavCmd(args []string) {
 		}
 		davHandler.ServeHTTP(w, r)
 	})
-	// 8055：只提供网页管理端（/_admin），非 /_admin 一律 404；不做来源限制
+	// 管理端：TCP 模式只接受 /_admin；网关模式接受 /app/<应用名>/... 并剥离前缀。
 	adminHandler := adminSrv.Wrap(http.NotFoundHandler())
-	adminHTTP := &http.Server{Addr: *addr,
-		Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second}
+	if gatewayBase != "" {
+		adminHandler = gatewayPrefixHandler(gatewayBase, adminHandler)
+	}
+	adminHTTP := &http.Server{Handler: accessLog(logKindAdmin, adminHandler), ReadHeaderTimeout: 30 * time.Second}
+
+	var adminLn net.Listener
+	var err error
+	if *socketPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*socketPath), 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, "创建 Socket 目录失败:", err)
+			os.Exit(1)
+		}
+		// 残留 Socket 会让 listen 失败，飞牛网关侧表现为 502。
+		if err := os.Remove(*socketPath); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, "清理旧 Socket 失败:", err)
+			os.Exit(1)
+		}
+		adminLn, err = net.Listen("unix", *socketPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "监听 Unix Socket 失败:", err)
+			os.Exit(1)
+		}
+		// 飞牛网关工作进程可能与应用不是同一用户；不要给 0777。
+		if err := os.Chmod(*socketPath, 0o666); err != nil {
+			fmt.Fprintln(os.Stderr, "设置 Socket 权限失败:", err)
+		}
+	} else {
+		adminLn, err = net.Listen("tcp", *addr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "监听管理端端口失败:", err)
+			os.Exit(1)
+		}
+	}
 
 	// 5255：只提供 WebDAV，管理页路径不可达
 	davHTTP := &http.Server{Addr: *davAddr, ReadHeaderTimeout: 30 * time.Second,
@@ -354,9 +400,15 @@ func webdavCmd(args []string) {
 		}))}
 
 	errCh := make(chan error, 2)
-	go func() { errCh <- adminHTTP.ListenAndServe() }()
+	go func() { errCh <- adminHTTP.Serve(adminLn) }()
 	go func() { errCh <- davHTTP.ListenAndServe() }()
-	fmt.Printf("WebDAV 服务: http://%s\n网页管理端: http://%s/_admin\n", *davAddr, *addr)
+	if gatewayBase != "" {
+		fmt.Printf("飞牛统一网关管理端: %s/_admin/\n", gatewayBase)
+		fmt.Printf("网关 Socket: %s\n", *socketPath)
+	} else {
+		fmt.Printf("网页管理端: http://%s/_admin\n", *addr)
+	}
+	fmt.Printf("WebDAV 服务: http://%s\n", *davAddr)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -393,6 +445,9 @@ func webdavCmd(args []string) {
 	}()
 	<-shutdownDone
 	<-shutdownDone
+	if *socketPath != "" {
+		_ = os.Remove(*socketPath)
+	}
 }
 
 func lsCmd(args []string) {
@@ -428,4 +483,54 @@ func webdavWriteMethod(m string) bool {
 		return true
 	}
 	return false
+}
+
+func envDefault(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+// normalizeGatewayPrefix 只保留用于路由的路径前缀，去掉末尾斜杠。
+func normalizeGatewayPrefix(prefix string) string {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return "/app/tianymount"
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
+	}
+	return strings.TrimRight(prefix, "/")
+}
+
+// gatewayPrefixHandler 处理飞牛统一网关转发的 /app/<应用名>/... 路径。
+// 网关会把完整原始路径转发给 Socket，这里剥离前缀后再交给管理端路由；
+// 根路径直接落到管理端首页，避免 iframe 内出现 3xx 重定向循环。
+func gatewayPrefixHandler(prefix string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		strip := func(path string) {
+			clone := new(http.Request)
+			*clone = *r
+			u := *r.URL
+			u.Path = path
+			u.RawPath = ""
+			clone.URL = &u
+			next.ServeHTTP(w, clone)
+		}
+		switch {
+		case p == prefix, p == prefix+"/":
+			strip("/_admin/")
+		case strings.HasPrefix(p, prefix+"/"):
+			strip(strings.TrimPrefix(p, prefix))
+		case p == "/":
+			strip("/_admin/")
+		case strings.HasPrefix(p, "/_admin"), p == "/favicon.ico":
+			// 兼容网关已剥离前缀的情况，便于本地用 curl --unix-socket 调试。
+			next.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
 }

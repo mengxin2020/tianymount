@@ -24,7 +24,7 @@ func TestNormPath(t *testing.T) {
 }
 
 func TestRenderIndexHTML(t *testing.T) {
-	html := string(renderIndexHTML())
+	html := string((&Admin{}).renderIndexHTML())
 	if strings.Contains(html, "<!--APP_JS-->") {
 		t.Fatal("app.js placeholder was not replaced")
 	}
