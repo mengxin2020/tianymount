@@ -294,20 +294,12 @@ func Apply(target string) (Result, error) {
 		return Result{}, err
 	}
 
-	// 重装 FPK 时应用中心会重写 target 目录，更新包要放在系统临时目录，
-	// 避免安装过程中还没读取就被清掉。
-	fpk, err := os.CreateTemp(os.TempDir(), ".tianyi-update-fpk-*")
+	fpk, err := os.CreateTemp(filepath.Dir(exe), ".tianyi-update-fpk-*")
 	if err != nil {
 		return Result{}, err
 	}
 	fpkName := fpk.Name()
-	// 完整重装路径会把 FPK 交给 appcenter-cli，临时文件由重装协程负责清理。
-	fpkKept := false
-	defer func() {
-		if !fpkKept {
-			_ = os.Remove(fpkName)
-		}
-	}()
+	defer os.Remove(fpkName)
 
 	hasher := sha256.New()
 	client := &http.Client{Transport: newStreamTransport()}
@@ -370,29 +362,6 @@ func Apply(target string) (Result, error) {
 		return Result{}, err
 	}
 
-	result := Result{
-		Version: NormalizeVersion(release.TagName),
-		Asset:   asset.Name,
-	}
-
-	// FPK 安装布局：交给应用中心完整重装，确保生命周期脚本、ui/config 里的
-	// 网关入口与 manifest 一起更新。仅替换二进制会让旧的端口模式脚本继续生效，
-	// 桌面图标也不会切到 /app/tianymount。
-	if cli := findAppCenterCLI(); cli != "" {
-		fpkKept = true
-		go func() {
-			time.Sleep(500 * time.Millisecond) // 先让更新响应返回给浏览器
-			// 重装脚本在独立进程里使用更新包，这里不能提前删除。
-			if err := reinstallFPK(cli, fpkName); err != nil {
-				fmt.Fprintln(os.Stderr, "[update] 启动 FPK 重装失败:", err)
-			}
-		}()
-		result.RestartScheduled = true
-		result.Message = "已验证更新包，正在按飞牛统一网关模式重新安装 FPK 并重启服务"
-		return result, nil
-	}
-
-	// 直接运行二进制的部署：没有应用中心可用，沿用替换程序 + 重启脚本。
 	backup := exe + ".bak"
 	_ = os.Remove(backup)
 	if err := os.Rename(exe, backup); err != nil {
@@ -402,7 +371,12 @@ func Apply(target string) (Result, error) {
 		_ = os.Rename(backup, exe)
 		return Result{}, fmt.Errorf("替换程序失败: %w", err)
 	}
-	result.Message = "更新包已替换，重启后生效"
+
+	result := Result{
+		Version: NormalizeVersion(release.TagName),
+		Asset:   asset.Name,
+		Message: "更新包已替换，重启后生效",
+	}
 	if script := findRestartScript(exe); script != "" {
 		go func() {
 			time.Sleep(500 * time.Millisecond)
@@ -414,119 +388,7 @@ func Apply(target string) (Result, error) {
 		result.RestartScheduled = true
 		result.Message = "更新包已替换，正在自动重启服务"
 	}
-	if os.Getenv("TRIM_APPDEST") != "" {
-		// 没有 appcenter-cli 时无法刷新网关入口，明确告知而不是让用户以为已切换。
-		result.Message += "；未找到 appcenter-cli，网关入口未更新，请在应用中心手动重新安装 FPK"
-	}
 	return result, nil
-}
-
-// lookPath 可被测试替换，用于模拟设备上是否存在 appcenter-cli。
-var lookPath = exec.LookPath
-
-// findAppCenterCLI 查找飞牛应用中心命令行工具。
-func findAppCenterCLI() string {
-	if p, err := lookPath("appcenter-cli"); err == nil && p != "" {
-		return p
-	}
-	for _, p := range []string{"/usr/trim/bin/appcenter-cli", "/usr/bin/appcenter-cli", "/usr/local/bin/appcenter-cli", "/bin/appcenter-cli"} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
-	}
-	return ""
-}
-
-// reinstallScript 用独立脚本完成重装。本机 appcenter-cli 的 install-fpk 对
-// 已安装应用只会返回 "Application [...] is installed."，必须先卸载；卸载会
-// 停止当前进程，所以重装流程放到独立进程，脚本自身先复制备份再执行。
-const reinstallScript = `#!/bin/bash
-set -uo pipefail
-FPK="$1"
-APP=tianymount
-CLI="${TM_CLI:-/usr/trim/bin/appcenter-cli}"
-LOG="${TIANYI_LOG:-/tmp/tianymount.log}"
-DATA_DIR="${TM_DATA_DIR:-}"
-CONF_DIR="${TM_CONF_DIR:-}"
-STAMP="$(date +%Y%m%d%H%M%S)"
-BACKUP="/tmp/${APP}-update-backup-${STAMP}"
-ENV_FILE="/tmp/${APP}-update-env-${STAMP}"
-log() { printf '%s [reinstall] %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null || true; }
-
-log "start: ${FPK}"
-mkdir -p "$BACKUP" || exit 1
-if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
-    cp -a "$DATA_DIR" "$BACKUP/data" && log "backup data dir"
-fi
-if [ -n "$CONF_DIR" ] && [ -d "$CONF_DIR" ]; then
-    cp -a "$CONF_DIR" "$BACKUP/conf" && log "backup conf dir"
-fi
-# 向导字段留空，config_callback 会从恢复的 webdav.conf 保留原凭据
-printf 'wizard_webdav_user=\nwizard_webdav_pass=\nwizard_admin_pass=\n' > "$ENV_FILE"
-
-"$CLI" manual-install enable >> "$LOG" 2>&1 </dev/null || log "manual-install enable failed (ignored)"
-log "uninstall ${APP}"
-"$CLI" uninstall "$APP" >> "$LOG" 2>&1 </dev/null
-# 卸载可能删除 @appdata；安装前恢复，确保安装回调能读到旧配置
-if [ -n "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ] && [ -d "$BACKUP/data" ]; then
-    mkdir -p "$DATA_DIR" && cp -a "$BACKUP/data/." "$DATA_DIR/" && log "restore data dir before install"
-fi
-if [ -n "$CONF_DIR" ] && [ ! -d "$CONF_DIR" ] && [ -d "$BACKUP/conf" ]; then
-    mkdir -p "$CONF_DIR" && cp -a "$BACKUP/conf/." "$CONF_DIR/" && log "restore conf dir before install"
-fi
-
-log "install-fpk ${FPK}"
-"$CLI" install-fpk "$FPK" -e "$ENV_FILE" >> "$LOG" 2>&1 </dev/null
-rc=$?
-if [ $rc -eq 0 ]; then
-    log "start ${APP}"
-    "$CLI" start "$APP" >> "$LOG" 2>&1 </dev/null
-    rc=$?
-fi
-if [ $rc -eq 0 ]; then
-    rm -f "$FPK"
-fi
-log "done rc=${rc} backup=${BACKUP}"
-exit $rc
-`
-
-// reinstallFPK 启动独立重装进程。返回成功只表示脚本已启动，
-// 后续进度与失败原因写入应用日志（重装会停掉当前进程）。
-func reinstallFPK(cli, fpk string) error {
-	if cli == "" {
-		return errors.New("未找到 appcenter-cli")
-	}
-	script, err := os.CreateTemp(os.TempDir(), ".tianyi-reinstall-*.sh")
-	if err != nil {
-		return err
-	}
-	scriptName := script.Name()
-	if _, err := script.WriteString(reinstallScript); err != nil {
-		_ = script.Close()
-		_ = os.Remove(scriptName)
-		return err
-	}
-	if err := script.Chmod(0o700); err != nil {
-		_ = script.Close()
-		_ = os.Remove(scriptName)
-		return err
-	}
-	if err := script.Close(); err != nil {
-		_ = os.Remove(scriptName)
-		return err
-	}
-	cmd := exec.Command("/bin/bash", scriptName, fpk)
-	cmd.Env = append(os.Environ(),
-		"TM_CLI="+cli,
-		"TM_DATA_DIR="+os.Getenv("TRIM_PKGVAR"),
-		"TM_CONF_DIR="+os.Getenv("TRIM_PKGETC"),
-		"TIANYI_LOG="+os.Getenv("TIANYI_LOG"),
-	)
-	if err := cmd.Start(); err != nil {
-		_ = os.Remove(scriptName)
-		return fmt.Errorf("启动 FPK 重装失败: %w", err)
-	}
-	return nil
 }
 
 func newStreamTransport() *http.Transport {

@@ -2,14 +2,12 @@ package updater
 
 import (
 	"crypto/md5"
-	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
-	"strings"
 	"testing"
 )
 
@@ -117,34 +115,5 @@ func TestVerifyDigest(t *testing.T) {
 	}
 	if err := verifyDigest("sha256:deadbeef", sum[:]); err == nil {
 		t.Fatal("invalid digest accepted")
-	}
-}
-
-func TestFindAppCenterCLI(t *testing.T) {
-	old := lookPath
-	defer func() { lookPath = old }()
-
-	lookPath = func(string) (string, error) { return "/opt/fnos/bin/appcenter-cli", nil }
-	if got := findAppCenterCLI(); got != "/opt/fnos/bin/appcenter-cli" {
-		t.Fatalf("PATH lookup returned %q", got)
-	}
-
-	lookPath = func(string) (string, error) { return "", errors.New("not found") }
-	if got := findAppCenterCLI(); got != "" {
-		t.Fatalf("unexpected CLI fallback on test host: %q", got)
-	}
-}
-
-func TestReinstallFPKRequiresCLI(t *testing.T) {
-	if err := reinstallFPK("", "/tmp/test.fpk"); err == nil {
-		t.Fatal("expected failure without appcenter-cli")
-	}
-}
-
-func TestReinstallScriptCoversUpgradeSteps(t *testing.T) {
-	for _, step := range []string{"uninstall", "install-fpk", " -e ", "start", "backup", "restore"} {
-		if !strings.Contains(reinstallScript, step) {
-			t.Errorf("reinstall script is missing step %q", step)
-		}
 	}
 }
