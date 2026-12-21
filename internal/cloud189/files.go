@@ -276,7 +276,7 @@ func (c *Client) DownloadFrom(fileID string, offset int64) (io.ReadCloser, error
 			return nil, e
 		}
 		c.rememberDownloadURL(fileID, u)
-		body, status, err = c.openDownload(u, offset)
+		body, _, err = c.openDownload(u, offset)
 	}
 	if err != nil {
 		return nil, err

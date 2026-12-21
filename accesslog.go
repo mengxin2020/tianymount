@@ -296,8 +296,9 @@ func captureParams(r *http.Request) (string, *bytes.Buffer) {
 			io.Reader
 			io.Closer
 		}{io.TeeReader(r.Body, &limitedBuf{b: buf, max: 4096}), r.Body}
-		out := oneLine(strings.Join(parts, " "), 400)
-		return out, buf
+		// multipart 参数不在此时解析：文件名等额外信息由请求完成后
+		// 的 peekExtra 从缓存的原始字节中提取。
+		return "", buf
 	}
 	return oneLine(strings.Join(parts, " "), 400), nil
 }

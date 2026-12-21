@@ -591,6 +591,17 @@ func (f *file) Read(p []byte) (int, error) {
 		f.mu.Unlock()
 		f.startPrefetch(startPrefetch)
 		f.mu.Lock()
+		// startPrefetch 期间，并发的缓存命中可能已关闭并置空 body，重新打开防止对 nil 调用 Read
+		if f.body == nil {
+			if off >= size {
+				return 0, io.EOF
+			}
+			body, err = f.downloadFrom(f.obj.GetID(), off)
+			if err != nil {
+				return 0, err
+			}
+			f.body = body
+		}
 	}
 	n, err := f.body.Read(p)
 	f.pos += int64(n)

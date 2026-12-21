@@ -722,6 +722,11 @@ func (c *Client) refreshToken(depth int) error {
 	}
 	epoch := c.currentLoginEpoch()
 	issuedRT := snapshot.RefreshToken
+	if issuedRT == "" {
+		// 快照为空、实际回退使用配置中的 refreshToken 发起刷新时，
+		// 用实际参与请求的值参与代次校验，避免空串导致刷新结果被无条件误判丢弃。
+		issuedRT = rt
+	}
 	var resp RefreshTokenResp
 	var erron RespErr
 	_, err := c.client.R().
@@ -743,7 +748,9 @@ func (c *Client) refreshToken(depth int) error {
 		return fmt.Errorf("refresh token failed: %s", resp.Msg)
 	}
 	c.mu.Lock()
-	if c.loginEpoch != epoch || (c.token != nil && c.token.RefreshToken != issuedRT) {
+	// token 中 refreshToken 为空说明尚无可靠的基线值，此时只依赖代次校验，
+	// 避免与回退取自配置的 issuedRT 比较造成误判。
+	if c.loginEpoch != epoch || (c.token != nil && c.token.RefreshToken != "" && c.token.RefreshToken != issuedRT) {
 		c.mu.Unlock()
 		return errors.New("登录态已变化，丢弃过期的 token 刷新结果")
 	}
