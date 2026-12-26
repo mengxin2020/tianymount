@@ -14,7 +14,7 @@ Copyright (c) 2026 mengxin2020
 本项目使用的 Go 模块包括但不限于：
 
 - github.com/go-resty/resty/v2
-- github.com/hanwen/go-fuse/v2
+- github.com/hanwen/go-fuse/v3
 - github.com/skip2/go-qrcode
 - golang.org/x/net
 - golang.org/x/sys
