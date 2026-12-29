@@ -912,10 +912,11 @@
   var davPort = '5255';
   function updateDavPort(port) {
     var next = String(port || '5255');
-    if (next !== davPort || !$('#davUrl').textContent) {
+    // WebDAV 服务仅提供明文 HTTP（见 main.go），网关管理页可能是 HTTPS，需固定 http://
+    var davUrl = 'http://' + location.hostname + ':' + next + '/';
+    if (next !== davPort || $('#davUrl').textContent !== davUrl) {
       davPort = next;
-      var davOrigin = location.protocol + '//' + location.hostname + ':' + davPort;
-      $('#davUrl').textContent = davOrigin + '/';
+      $('#davUrl').textContent = davUrl;
     }
     var label = $('#davPortLabel');
     if (label) label.textContent = davPort;
