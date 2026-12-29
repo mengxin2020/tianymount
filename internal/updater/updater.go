@@ -35,10 +35,85 @@ const (
 	maxAssetSize    = int64(512) << 20 // 512 MiB，足够 FPK 更新且避免异常响应撑爆磁盘
 	userAgent       = "tianyi-mount-updater"
 	checkAPITimeout = 20 * time.Second
+	downloadTimeout = 10 * time.Minute // 防止代理或直连慢速传输长期占用更新锁
+
+	// DefaultGHProxy 是默认的 GitHub 加速代理前缀；用于国内网络加速访问 Releases。
+	DefaultGHProxy = "https://gh-proxy.org/"
 )
 
 // APIBase 可被测试替换；生产环境始终指向 GitHub API。
 var APIBase = "https://api.github.com"
+
+// ghProxy 为 GitHub API 与 Release 下载链接的加速代理前缀，可由 TIANYI_GH_PROXY 覆盖。
+// 设为空 / off / none / 0 / false / direct 时直连 GitHub；仅允许 HTTPS 代理。
+var ghProxy = defaultGHProxy()
+
+func defaultGHProxy() string {
+	v, ok := os.LookupEnv("TIANYI_GH_PROXY")
+	if !ok {
+		return DefaultGHProxy
+	}
+	return normalizeGHProxy(v)
+}
+
+func normalizeGHProxy(v string) string {
+	v = strings.TrimSpace(v)
+	switch strings.ToLower(v) {
+	case "", "off", "none", "0", "false", "direct":
+		return ""
+	}
+	if !strings.HasPrefix(v, "https://") {
+		return ""
+	}
+	return strings.TrimRight(v, "/") + "/"
+}
+
+// proxiedURL 给 GitHub API / Release 下载地址加代理前缀；非 GitHub 地址保持原样。
+func proxiedURL(raw string) string {
+	prefix := strings.TrimRight(ghProxy, "/")
+	if prefix == "" {
+		return raw
+	}
+	if !strings.HasPrefix(raw, "https://github.com/") && !strings.HasPrefix(raw, "https://api.github.com/") {
+		return raw
+	}
+	return prefix + "/" + raw
+}
+
+// fetchWithFallback 优先走代理，失败或返回非 200 时自动回退直连。
+func fetchWithFallback(client *http.Client, proxied, direct string, headers map[string]string) (*http.Response, error) {
+	get := func(url string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		return client.Do(req)
+	}
+	res, err := get(proxied)
+	if err == nil && res.StatusCode == http.StatusOK {
+		return res, nil
+	}
+	proxyStatus := 0
+	if res != nil {
+		proxyStatus = res.StatusCode
+		res.Body.Close()
+	}
+	if proxied == direct {
+		// 代理关闭或地址非 GitHub 时两者相同，无需重复请求
+		return res, err
+	}
+	fallback, err2 := get(direct)
+	if err2 != nil {
+		if err != nil {
+			return nil, fmt.Errorf("代理请求失败: %w；直连失败: %v", err, err2)
+		}
+		return nil, fmt.Errorf("代理返回 HTTP %d；直连失败: %w", proxyStatus, err2)
+	}
+	return fallback, nil
+}
 
 // Asset 是 GitHub Release 资产的最小字段集。
 type Asset struct {
@@ -104,14 +179,11 @@ func fetchLatest(force bool) (Release, bool, error) {
 	releaseCache.Unlock()
 
 	client := &http.Client{Timeout: checkAPITimeout}
-	url := strings.TrimRight(APIBase, "/") + "/repos/" + Repo + "/releases/latest"
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return Release{}, false, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", userAgent)
-	res, err := client.Do(req)
+	rawURL := strings.TrimRight(APIBase, "/") + "/repos/" + Repo + "/releases/latest"
+	res, err := fetchWithFallback(client, proxiedURL(rawURL), rawURL, map[string]string{
+		"Accept":     "application/vnd.github+json",
+		"User-Agent": userAgent,
+	})
 	if err != nil {
 		return Release{}, false, err
 	}
@@ -302,22 +374,35 @@ func Apply(target string) (Result, error) {
 	defer os.Remove(fpkName)
 
 	hasher := sha256.New()
-	client := &http.Client{Transport: newStreamTransport()}
-	res, err := client.Get(asset.BrowserDownloadURL)
-	if err != nil {
-		_ = fpk.Close()
-		return Result{}, err
+	client := &http.Client{Timeout: downloadTimeout, Transport: newStreamTransport()}
+	headers := map[string]string{"User-Agent": userAgent}
+	proxied := proxiedURL(asset.BrowserDownloadURL)
+	download := func(url string) (int64, error) {
+		res, err := fetchWithFallback(client, url, asset.BrowserDownloadURL, headers)
+		if err != nil {
+			return 0, err
+		}
+		defer res.Body.Close()
+		var reader io.Reader = res.Body
+		if asset.Size > 0 {
+			reader = io.LimitReader(res.Body, asset.Size+1)
+		}
+		return io.Copy(io.MultiWriter(fpk, hasher), reader)
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		_ = fpk.Close()
-		return Result{}, fmt.Errorf("下载更新失败: HTTP %d", res.StatusCode)
+	written, err := download(proxied)
+	if err != nil && proxied != asset.BrowserDownloadURL {
+		// 代理响应体中途失败：清空已写入内容与哈希后回退直连重试
+		if e := fpk.Truncate(0); e != nil {
+			_ = fpk.Close()
+			return Result{}, e
+		}
+		if _, e := fpk.Seek(0, 0); e != nil {
+			_ = fpk.Close()
+			return Result{}, e
+		}
+		hasher.Reset()
+		written, err = download(asset.BrowserDownloadURL)
 	}
-	var reader io.Reader = res.Body
-	if asset.Size > 0 {
-		reader = io.LimitReader(res.Body, asset.Size+1)
-	}
-	written, err := io.Copy(io.MultiWriter(fpk, hasher), reader)
 	_ = fpk.Close()
 	if err != nil {
 		return Result{}, fmt.Errorf("下载更新失败: %w", err)

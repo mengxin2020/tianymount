@@ -1,5 +1,5 @@
 #!/bin/bash
-# 保存安装向导的 WebDAV 与管理端认证配置
+# 保存安装向导的 WebDAV 端口与认证配置
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
@@ -9,6 +9,7 @@ mkdir -p "$(dirname "${CONF}")" 2>/dev/null || true
     printf 'WEBDAV_USER=%q\n' "${wizard_webdav_user:-}"
     printf 'WEBDAV_PASS=%q\n' "${wizard_webdav_pass:-}"
     printf 'ADMIN_PASS=%q\n' "${wizard_admin_pass:-}"
+    printf 'DAV_PORT=%q\n' "$(ty_dav_port "${wizard_dav_port:-}")"
 } > "${CONF}"
 chmod 600 "${CONF}" 2>/dev/null || true
 exit 0

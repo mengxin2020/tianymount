@@ -44,6 +44,7 @@ type Admin struct {
 	started        time.Time
 	logFile        string
 	basePath       string // 飞牛统一网关前缀；为空表示直连端口模式
+	davPort        string // WebDAV 实际监听端口，供管理页展示访问地址
 	fuse           FuseController
 	onRootChange   func(root string, readOnly bool)
 	onFamilyChange func(enabled bool)
@@ -145,7 +146,7 @@ func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
 }
 
 func New(c *cloud189.Client, version string) *Admin {
-	a := &Admin{client: c, version: version, started: time.Now(), status: "idle", sessions: make(map[string]int64), loginFails: make(map[string]*loginFailure)}
+	a := &Admin{client: c, version: version, started: time.Now(), status: "idle", davPort: "5255", sessions: make(map[string]int64), loginFails: make(map[string]*loginFailure)}
 	if _, err := rand.Read(a.authSecret[:]); err != nil {
 		// 极少数环境下系统随机数不可用；退化为时间+进程号，仍避免把密码本身用作密钥
 		binary.LittleEndian.PutUint64(a.authSecret[:8], uint64(time.Now().UnixNano()))
@@ -163,6 +164,22 @@ func (a *Admin) SetLogFile(p string) { a.logFile = p }
 // SetBasePath 设置飞牛统一网关前缀（如 /app/tianymount）。
 // 网关模式下浏览器看到的是 /app/<应用名>/...，页面里的 /_admin 请求必须带前缀。
 func (a *Admin) SetBasePath(p string) { a.basePath = strings.TrimRight(p, "/") }
+
+// SetDAVPort 设置 WebDAV 实际监听端口，供管理页展示与复制访问地址。
+func (a *Admin) SetDAVPort(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		p = "5255"
+	}
+	a.davPort = p
+}
+
+func (a *Admin) webDAVPort() string {
+	if a.davPort == "" {
+		return "5255"
+	}
+	return a.davPort
+}
 
 // SetFuse 注入 FUSE 挂载控制器
 func (a *Admin) SetFuse(f FuseController) { a.fuse = f }

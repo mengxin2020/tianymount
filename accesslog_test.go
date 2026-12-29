@@ -1,9 +1,41 @@
 package main
 
 import (
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 )
+
+type failAfterReader struct {
+	data []byte
+	done bool
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, errors.New("broken body")
+	}
+	r.done = true
+	return copy(p, r.data), errors.New("broken body")
+}
+
+func (r *failAfterReader) Close() error { return nil }
+
+func TestCaptureParamsRestoresBodyOnReadError(t *testing.T) {
+	want := `{"path":"abc"}`
+	r := &http.Request{
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		ContentLength: int64(len(want)),
+		Body:          &failAfterReader{data: []byte(want)},
+	}
+	captureParams(r)
+	got, err := io.ReadAll(r.Body)
+	if err != nil || string(got) != want {
+		t.Fatalf("restored body = %q, err = %v, want %q", got, err, want)
+	}
+}
 
 func TestOneLineSanitizesLogInjection(t *testing.T) {
 	in := "/_admin/api/\n[fake] success HTTP 200\r\nnext\tline"

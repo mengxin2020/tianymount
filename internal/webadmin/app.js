@@ -157,6 +157,7 @@
     }
     $('#davState').textContent = d.webdav_enabled === false ? '已关闭' : '运行中';
     $('#davState').style.color = d.webdav_enabled === false ? 'var(--danger)' : '';
+    updateDavPort(d.dav_port);
     $('#davUser').textContent = d.webdav_user ? d.webdav_user : '未启用认证（任何人可访问）';
     $('#verText').textContent = (d.version || 'dev') + ' · 已运行 ' + fmtDur(d.uptime);
     updateRootChip();
@@ -784,7 +785,8 @@
         '<div><span>配置文件</span><code>' + esc(d.config_path || '—') + '</code></div>'
         + '<div><span>日志文件</span><code>' + esc(d.log_file || '未配置') + '</code></div>'
         + '<div><span>管理密码</span><code>' + (d.admin_locked ? '已启用' : '未启用') + '</code></div>'
-        + '<div><span>WebDAV 认证</span><code>' + (d.webdav_user ? '已启用（' + esc(d.webdav_user) + '）' : '未启用') + '</code></div>';
+        + '<div><span>WebDAV 认证</span><code>' + (d.webdav_user ? '已启用（' + esc(d.webdav_user) + '）' : '未启用') + '</code></div>'
+        + '<div><span>WebDAV 端口</span><code>' + esc(d.dav_port || '5255') + '</code></div>';
     }).catch(function (e) {
       $('#settingsInfo').innerHTML = '<div class="err">' + esc(e.message) + '</div>';
     });
@@ -907,8 +909,18 @@
 
   // ---- 初始化 ----
   var origin = location.origin;
-  var davOrigin = location.protocol + '//' + location.hostname + ':5255';
-  $('#davUrl').textContent = davOrigin + '/';
+  var davPort = '5255';
+  function updateDavPort(port) {
+    var next = String(port || '5255');
+    if (next !== davPort || !$('#davUrl').textContent) {
+      davPort = next;
+      var davOrigin = location.protocol + '//' + location.hostname + ':' + davPort;
+      $('#davUrl').textContent = davOrigin + '/';
+    }
+    var label = $('#davPortLabel');
+    if (label) label.textContent = davPort;
+  }
+  updateDavPort(davPort);
   $('#adminUrl').textContent = origin + '/_admin';
 
   document.addEventListener('click', function (ev) {

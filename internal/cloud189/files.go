@@ -19,16 +19,19 @@ func (c *Client) cachePath(path, id string) {
 	if len(c.pathCache) >= pathCacheMax {
 		var oldest string
 		var oldestAt time.Time
+		found := false
 		for k, e := range c.pathCache {
 			if time.Since(e.at) >= pathCacheTTL {
-				oldest = k
+				oldest, found = k, true
 				break
 			}
-			if oldest == "" || e.at.Before(oldestAt) {
-				oldest, oldestAt = k, e.at
+			if !found || e.at.Before(oldestAt) {
+				oldest, oldestAt, found = k, e.at, true
 			}
 		}
-		delete(c.pathCache, oldest)
+		if found {
+			delete(c.pathCache, oldest)
+		}
 	}
 	c.pathCache[path] = pathCacheEntry{id: id, at: time.Now()}
 	c.cacheMu.Unlock()

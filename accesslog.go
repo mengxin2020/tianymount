@@ -36,6 +36,7 @@ var adminOpNames = map[string]string{
 	"/_admin/api/logout":         "退出云盘登录",
 	"/_admin/api/qr.png":         "获取登录二维码",
 	"/_admin/api/quota":          "查询容量",
+	"/_admin/api/space":          "切换云空间",
 	"/_admin/api/list":           "浏览云盘目录",
 	"/_admin/api/mkdir":          "新建文件夹",
 	"/_admin/api/rename":         "重命名",
@@ -281,8 +282,9 @@ func captureParams(r *http.Request) (string, *bytes.Buffer) {
 	switch {
 	case strings.Contains(ct, "application/json") && r.ContentLength > 0 && r.ContentLength <= 8192:
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+		// 即使读取中途失败也要把已读字节放回，避免后续 handler 收到被截空的请求体
+		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if err == nil {
-			r.Body = io.NopCloser(bytes.NewReader(raw))
 			var m map[string]interface{}
 			if json.Unmarshal(raw, &m) == nil {
 				if s := formatKV(m); s != "" {

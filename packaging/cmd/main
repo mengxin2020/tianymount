@@ -12,7 +12,12 @@ SOCKET_PATH="${APP_TARGET}/app.sock"
 DAV_PORT="${TRIM_SERVICE_PORT:-5255}"
 CONF="${TRIM_PKGETC:-/tmp}/webdav.conf"
 [ -r "${CONF}" ] && . "${CONF}"
-DAV_PORT="${DAV_PORT:-5255}"
+# 安装向导 / 配置文件中的 DAV_PORT 优先于 manifest 默认端口；非法值回退 5255
+DAV_PORT="$(ty_dav_port "${DAV_PORT:-}")"
+# 更新加速代理：webdav.conf 的 GH_PROXY 可覆盖外部注入的 TIANYI_GH_PROXY
+if [ -n "${GH_PROXY:-}" ]; then
+    TIANYI_GH_PROXY="${GH_PROXY}"
+fi
 
 case "${1:-}" in
     start)
@@ -27,6 +32,8 @@ case "${1:-}" in
             ARGS+=(-user "${WEBDAV_USER}")
             LOG_ARGS+=(-user "${WEBDAV_USER}")
         fi
+        # 仅显式配置时才导出，避免空值关闭默认 gh-proxy 加速；GH_PROXY=off 可关闭
+        if [ -n "${TIANYI_GH_PROXY:-}" ]; then export TIANYI_GH_PROXY; fi
         # 日志可能包含敏感提示，限制为 root 可读；服务以 root 运行
         touch "${TY_LOG}" 2>/dev/null && chmod 600 "${TY_LOG}" 2>/dev/null || true
         echo "$(date '+%F %T') Starting: ${TY_BIN} ${LOG_ARGS[*]}" >> "${TY_LOG}"
@@ -37,10 +44,17 @@ case "${1:-}" in
         TIANYI_PASS="${WEBDAV_PASS:-}" \
         TIANYI_ADMIN_PASS="${ADMIN_PASS:-}" \
         nohup "${TY_BIN}" "${ARGS[@]}" >> "${TY_LOG}" 2>&1 &
-        printf "%s" "$!" > "${TY_PID}"
-        # 等 Socket 真正就绪再上报启动成功，避免应用中心误判。
+        pid="$!"
+        printf "%s" "${pid}" > "${TY_PID}"
+        # 等 Socket 真正就绪再上报启动成功，避免应用中心误判；
+        # 若 WebDAV 端口被占用导致进程提前退出，直接给出明确提示。
         c=0
-        while [ ! -S "${SOCKET_PATH}" ] && [ ${c} -lt 15 ]; do sleep 1; c=$((c+1)); done
+        while [ ! -S "${SOCKET_PATH}" ] && [ ${c} -lt 15 ]; do
+            if ! kill -0 "${pid}" 2>/dev/null; then
+                ty_fail "启动失败：进程已退出（可能是 ${DAV_PORT} 端口被占用），日志：${TY_LOG}"
+            fi
+            sleep 1; c=$((c+1))
+        done
         if [ ! -S "${SOCKET_PATH}" ]; then
             ty_fail "启动失败：网关 Socket 未就绪，日志：${TY_LOG}"
         fi

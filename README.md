@@ -26,25 +26,27 @@
 
 1. 从 [Releases](https://github.com/mengxin2020/tianymount/releases) 下载与设备架构匹配的 FPK。
 2. 在飞牛 NAS 的「应用中心」中选择「手动安装应用」，上传 FPK。
-3. 安装后打开桌面图标进入管理页，使用天翼云盘 App 扫码登录。
+3. 安装向导中可自定义 WebDAV 端口（默认 `5255`）；若与 openlist 等应用冲突，请改成未被占用的端口。安装后打开桌面图标进入管理页，使用天翼云盘 App 扫码登录。
 4. 在飞牛「文件管理 → 添加远程存储 → WebDAV」中填写：
-   - 地址：`http://<NAS IP>:5255`
+   - 地址：`http://<NAS IP>:<WebDAV 端口>`（默认 `http://<NAS IP>:5255`）
    - 用户名/密码：安装向导中设置的 WebDAV 凭据，或管理页中修改后的凭据
-5. 如需使用家庭云，在管理页「概览」勾选「启用家庭云」。启用后 WebDAV 地址为 `http://<NAS IP>:5255/家庭云/`。
+5. 如需使用家庭云，在管理页「概览」勾选「启用家庭云」。启用后 WebDAV 地址为 `http://<NAS IP>:<WebDAV 端口>/家庭云/`。管理页「服务信息」会显示当前实际端口并支持一键复制。
 
 
 ## 服务端口
 
 | 端口 | 用途 |
 |---|---|
-| `8055` | 网页管理端，访问 `/_admin` |
-| `5255` | WebDAV 服务 |
+| `8055` | 网页管理端，访问 `/_admin`（仅直接运行二进制时监听；FPK 模式走飞牛统一网关 `/app/tianymount`，不占端口） |
+| `5255`（默认，可自定义） | WebDAV 服务；FPK 安装向导填写「WebDAV 端口」，命令行使用 `-dav-addr` 或 `TIANYI_DAV_ADDR` / `TIANYI_DAV_PORT` |
 
-管理页地址：`http://<NAS IP>:8055/_admin`。
+FPK 安装后端口保存在 `${TRIM_PKGETC}/webdav.conf` 的 `DAV_PORT` 中，升级重装时会自动保留。管理页地址：`http://<NAS IP>:8055/_admin`（FPK 模式通过桌面图标或 `/app/tianymount/` 访问）。
 
 ## 在线更新
 
-管理页「设置 → 在线更新」会在登录管理页面后检查最新版本，并下载当前架构的 FPK。更新会校验 FPK 大小、SHA-256（若 Release 提供）、manifest 版本、`app.tgz` MD5，以及解出程序的 ELF 架构，然后原子替换当前程序；FPK 安装会自动重启服务，直接运行二进制的部署需手动重启。
+管理页「设置 → 在线更新」会在登录管理页面后检查最新版本，并下载当前架构的 FPK。默认通过 `https://gh-proxy.org/` 加速访问 GitHub API 与 Release 资产，代理不可用或返回异常时自动回退直连 GitHub；校验包括 FPK 大小、SHA-256（若 Release 提供）、manifest 版本、`app.tgz` MD5，以及解出程序的 ELF 架构，然后原子替换当前程序；FPK 安装会自动重启服务，直接运行二进制的部署需手动重启。
+
+如需更换或关闭加速代理，可设置环境变量 `TIANYI_GH_PROXY`（FPK 环境也可在 `${TRIM_PKGETC}/webdav.conf` 中写 `GH_PROXY`，重装时会自动保留）：设为 `off` / `none` / `0` / `false` / `direct` 直连 GitHub，或设为其他 HTTPS 代理前缀（如 `https://gh-proxy.net/`）。仅允许 HTTPS 代理，避免明文代理篡改更新包。
 
 ## 命令行使用
 
@@ -54,7 +56,7 @@
 # 扫码登录
 ./tianyi-mount-linux-arm64 login
 
-# 启动 WebDAV 与管理端
+# 启动 WebDAV 与管理端（-dav-addr 可自定义 WebDAV 端口）
 ./tianyi-mount-linux-arm64 webdav -addr :8055 -dav-addr :5255
 
 # FUSE 挂载（需要 /dev/fuse 和相应权限）
@@ -75,7 +77,7 @@ fnOS 1.2 及以上的应用中心使用 Windows ACL / Trim ACL 管理「可访�
 
 这属于 fnOS 的权限机制限制，不是 `chmod 777` 或 `allow_other` 能解决的问题。若需要让「飞牛音乐」等应用读取天翼云盘文件，请优先使用以下方式：
 
-1. 在飞牛「文件管理 → 远程挂载 → WebDAV」中挂载本服务的 `5255` 端口，再把该远程挂载目录授权给应用；
+1. 在飞牛「文件管理 → 远程挂载 → WebDAV」中挂载本服务的 WebDAV 端口（默认 `5255`），再把该远程挂载目录授权给应用；
 2. 将 FUSE 挂载到目标应用**已经授权**的文件夹内，并把该已授权文件夹作为应用的媒体库路径。
 
 FUSE 挂载点本身仍可通过飞牛文件管理器、SSH/命令行和第三方工具直接访问。
@@ -89,6 +91,9 @@ FUSE 挂载点本身仍可通过飞牛文件管理器、SSH/命令行和第三�
 | `TIANYI_USER` | WebDAV 用户名 | 空，表示不启用认证 |
 | `TIANYI_PASS` | WebDAV 密码 | 空 |
 | `TIANYI_ADMIN_PASS` | 管理端密码，仅配置为空时写入 | 空；启动网页服务时自动生成随机密码并写入配置文件 |
+| `TIANYI_DAV_ADDR` | WebDAV 监听地址（等同 `-dav-addr`） | `:5255` |
+| `TIANYI_DAV_PORT` | WebDAV 监听端口（优先级低于 `TIANYI_DAV_ADDR` 和 `-dav-addr`） | `5255` |
+| `TIANYI_GH_PROXY` | 在线更新的 GitHub 加速代理前缀（`off` 关闭并直连） | `https://gh-proxy.org/` |
 | `TIANYI_LOG` | 日志文件路径 | 标准输出 |
 
 ## 从源码构建

@@ -1,5 +1,5 @@
 #!/bin/bash
-# 保存安装向导的 WebDAV 认证配置
+# 保存安装向导的 WebDAV 端口与认证配置
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SELF_DIR}/_common"
@@ -9,12 +9,16 @@ mkdir -p "$(dirname "${CONF}")" 2>/dev/null || true
 OLD_ADMIN_LINE=""
 OLD_WEBDAV_USER_LINE=""
 OLD_WEBDAV_PASS_LINE=""
+OLD_DAV_PORT_LINE=""
+OLD_GH_PROXY_LINE=""
 if [ -r "${CONF}" ]; then
     OLD_ADMIN_LINE="$(grep '^ADMIN_PASS=' "${CONF}" | head -n1)"
-    # 在线更新会完整重装 FPK；向导可能不再携带这些值，必须保留原凭据，
-    # 否则重装后 WebDAV 认证被静默清空。
+    # 在线更新会完整重装 FPK；向导可能不再携带这些值，必须保留原凭据与端口，
+    # 否则重装后 WebDAV 认证被静默清空或端口被重置为 5255。
     OLD_WEBDAV_USER_LINE="$(grep '^WEBDAV_USER=' "${CONF}" | head -n1)"
     OLD_WEBDAV_PASS_LINE="$(grep '^WEBDAV_PASS=' "${CONF}" | head -n1)"
+    OLD_DAV_PORT_LINE="$(grep '^DAV_PORT=' "${CONF}" | head -n1)"
+    OLD_GH_PROXY_LINE="$(grep '^GH_PROXY=' "${CONF}" | head -n1)"
 fi
 {
     # %q 对单引号、反斜杠、换行等做 shell 安全转义，避免配置值被 source 时执行
@@ -39,6 +43,14 @@ fi
     else
         printf "ADMIN_PASS=%q\n" ""
     fi
+    if [ -n "${wizard_dav_port:-}" ]; then
+        printf "DAV_PORT=%q\n" "$(ty_dav_port "${wizard_dav_port}")"
+    elif [ -n "${OLD_DAV_PORT_LINE}" ]; then
+        printf '%s\n' "${OLD_DAV_PORT_LINE}"
+    else
+        printf "DAV_PORT=%q\n" "5255"
+    fi
+    [ -z "${OLD_GH_PROXY_LINE}" ] || printf '%s\n' "${OLD_GH_PROXY_LINE}"
 } > "${CONF}"
 chmod 600 "${CONF}" 2>/dev/null || true
 exit 0

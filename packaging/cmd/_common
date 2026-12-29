@@ -26,6 +26,23 @@ ty_fail() {
     exit 1
 }
 
+# 校验 WebDAV 端口（1-65535）；空值或非法值回退默认 5255。
+# 使用 10# 避免以 0 开头的输入被当成八进制；长度限制防止算术溢出。
+ty_dav_port() {
+    local p
+    p="$(printf '%s' "${1:-}" | tr -d '[:space:]')"
+    case "${p}" in
+        ''|*[!0-9]*) printf '5255'; return ;;
+    esac
+    [ "${#p}" -le 5 ] || { printf '5255'; return; }
+    p=$((10#${p}))
+    if [ "${p}" -ge 1 ] && [ "${p}" -le 65535 ]; then
+        printf '%s' "${p}"
+    else
+        printf '5255'
+    fi
+}
+
 # PID 复用检查：只有 cmdline 确实是本应用二进制时才认为匹配，避免误杀无关进程
 ty_pid_matches() {
     pid="$1"

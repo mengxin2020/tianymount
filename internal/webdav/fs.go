@@ -815,7 +815,10 @@ type dirFile struct {
 
 func (d *dirFile) Close() error                                 { return nil }
 func (d *dirFile) Read(p []byte) (int, error)                   { return 0, io.EOF }
-func (d *dirFile) Seek(offset int64, whence int) (int64, error) { return 0, nil }
+// Seek 不支持目录随机定位：返回 0,nil 会谎报定位成功，让调用方误以为后续 Readdir 从新偏移开始
+func (d *dirFile) Seek(offset int64, whence int) (int64, error) {
+	return 0, errors.New("directory is not seekable")
+}
 func (d *dirFile) Write(p []byte) (int, error)                  { return 0, errors.New("is a directory") }
 func (d *dirFile) Stat() (os.FileInfo, error)                   { return &fileInfo{obj: d.obj, name: d.name}, nil }
 

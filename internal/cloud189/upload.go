@@ -406,7 +406,8 @@ func (c *Client) putFileData(rawURL, localPath string, size int64, uploadFileID 
 		return fmt.Errorf("上传数据失败: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	// 错误响应可能异常巨大，限制读取量避免撑爆内存
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("上传数据失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

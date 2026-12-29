@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -58,6 +59,7 @@ func usage() {
   tianyi-mount login                          扫码登录（推荐）
   tianyi-mount login -username X -password Y  账号密码登录
   tianyi-mount webdav                         启动服务（8055 管理端 / 5255 WebDAV）
+  tianyi-mount webdav -dav-addr :5256         自定义 WebDAV 监听端口
   tianyi-mount webdav -socket /var/apps/tianymount/target/app.sock \
       -gateway-prefix /app/tianymount         飞牛统一网关模式（管理端走 Socket）
   tianyi-mount fuse -mount /mnt/tianyi        挂载为本地目录（需 FUSE 权限）
@@ -70,6 +72,9 @@ func usage() {
   TIANYI_PASS      WebDAV 密码
   TIANYI_ADMIN_PASS 管理端密码（仅首次写入配置）
   TIANYI_CONFIG    配置文件路径（默认 ~/.tianyi-mount.json）
+  TIANYI_DAV_ADDR  WebDAV 监听地址（等同 -dav-addr，默认 :5255）
+  TIANYI_DAV_PORT  WebDAV 监听端口（等同 -dav-addr :端口，优先级低于 TIANYI_DAV_ADDR）
+  TIANYI_GH_PROXY  更新下载加速代理（默认 https://gh-proxy.org/；设为 off 可直连 GitHub）
   SOCKET_PATH      Unix Socket 路径（等同 -socket，飞牛应用中心注入）
   GATEWAY_PREFIX   网关前缀（等同 -gateway-prefix，默认 /app/tianymount）`)
 }
@@ -178,7 +183,7 @@ func loginCmd(args []string) {
 func webdavCmd(args []string) {
 	fs := flag.NewFlagSet("webdav", flag.ExitOnError)
 	addr := fs.String("addr", ":8055", "网页管理端监听地址")
-	davAddr := fs.String("dav-addr", ":5255", "WebDAV 监听地址")
+	davAddr := fs.String("dav-addr", defaultDAVAddr(), "WebDAV 监听地址（默认 :5255，可用 -dav-addr 或 TIANYI_DAV_ADDR/PORT 修改）")
 	user := fs.String("user", os.Getenv("TIANYI_USER"), "WebDAV 用户名（可选）")
 	pass := fs.String("pass", os.Getenv("TIANYI_PASS"), "WebDAV 密码（可选）")
 	socketPath := fs.String("socket", os.Getenv("SOCKET_PATH"), "管理端 Unix Socket 路径（飞牛统一网关模式；留空则监听 TCP 端口）")
@@ -266,6 +271,7 @@ func webdavCmd(args []string) {
 	lastRoot := initRoot
 	adminSrv := webadmin.New(c, version)
 	adminSrv.SetBasePath(gatewayBase)
+	adminSrv.SetDAVPort(davPortFromAddr(*davAddr))
 	if p := os.Getenv("TIANYI_LOG"); p != "" {
 		adminSrv.SetLogFile(p)
 	}
@@ -389,7 +395,7 @@ func webdavCmd(args []string) {
 		}
 	}
 
-	// 5255：只提供 WebDAV，管理页路径不可达
+	// WebDAV 端口：只提供 WebDAV，管理页路径不可达
 	davHTTP := &http.Server{Addr: *davAddr, ReadHeaderTimeout: 30 * time.Second,
 		Handler: accessLog(logKindDAV, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/_admin") {
@@ -401,7 +407,13 @@ func webdavCmd(args []string) {
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- adminHTTP.Serve(adminLn) }()
-	go func() { errCh <- davHTTP.ListenAndServe() }()
+	go func() {
+		err := davHTTP.ListenAndServe()
+		if err != nil && err != http.ErrServerClosed {
+			err = fmt.Errorf("WebDAV 监听 %s 失败（端口可能被占用，可在安装向导或 -dav-addr / TIANYI_DAV_ADDR 中修改）: %w", *davAddr, err)
+		}
+		errCh <- err
+	}()
 	if gatewayBase != "" {
 		fmt.Printf("飞牛统一网关管理端: %s/_admin/\n", gatewayBase)
 		fmt.Printf("网关 Socket: %s\n", *socketPath)
@@ -490,6 +502,31 @@ func envDefault(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// defaultDAVAddr 从环境变量推导 WebDAV 默认监听地址；TIANYI_DAV_ADDR 优先，
+// TIANYI_DAV_PORT 只指定端口，便于 FPK 安装向导或容器部署避开端口冲突。
+func defaultDAVAddr() string {
+	if addr := strings.TrimSpace(os.Getenv("TIANYI_DAV_ADDR")); addr != "" {
+		return addr
+	}
+	if port := strings.TrimSpace(os.Getenv("TIANYI_DAV_PORT")); port != "" {
+		return ":" + port
+	}
+	return ":5255"
+}
+
+// davPortFromAddr 从监听地址提取 WebDAV 端口供管理页展示；无法解析时回退 5255。
+func davPortFromAddr(addr string) string {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		port = strings.TrimSpace(strings.TrimPrefix(addr, ":"))
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "5255"
+	}
+	return strconv.Itoa(n)
 }
 
 // normalizeGatewayPrefix 只保留用于路由的路径前缀，去掉末尾斜杠。
