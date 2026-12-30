@@ -52,6 +52,25 @@ func (c *Client) cachedPath(path string) (string, bool) {
 	return e.id, true
 }
 
+// PathOfID 反向查找路径缓存，返回该 ID 最近写入的路径（未命中返回空串）。
+// 用于日志展示（转存目标目录名等）；调用方在空串时应回退为显示 ID。
+func (c *Client) PathOfID(id string) string {
+	if id == "" {
+		return ""
+	}
+	c.ensureCacheFresh()
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	var bestPath string
+	var bestAt time.Time
+	for p, e := range c.pathCache {
+		if e.id == id && (bestPath == "" || e.at.After(bestAt)) {
+			bestPath, bestAt = p, e.at
+		}
+	}
+	return bestPath
+}
+
 // List 列出目录内容。短期缓存避免 WebDAV/FUSE 重复分页拉取同一大目录。
 func (c *Client) List(parentID string) ([]Object, error) {
 	c.ensureCacheFresh()
@@ -287,7 +306,8 @@ func (c *Client) DownloadFrom(fileID string, offset int64) (io.ReadCloser, error
 	if err != nil {
 		return nil, err
 	}
-	return body, nil
+	// 全局下载限速：WebDAV / FUSE / 管理端下载共用同一个带宽额度
+	return &throttledReader{r: body, limiter: c.downloadLimiter()}, nil
 }
 
 // safeDownloadRedirect 限制重定向次数，并拒绝指向本机/内网 IP 字面量的 Location，
@@ -477,6 +497,8 @@ func (c *Client) batchTask(opType string, items []batchTaskItem, targetFolderID 
 
 func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration) error {
 	deadline := time.Now().Add(maxWait)
+	// lastStatus 记录最近一次查询到的状态，用于超时时区分"受理中"与真正卡死
+	lastStatus := -1
 	for {
 		var resp struct {
 			ResCode     int    `json:"res_code"`
@@ -495,6 +517,7 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 		if resp.ResCode != 0 {
 			return fmt.Errorf("查询任务 %s 失败: res_code=%d", taskID, resp.ResCode)
 		}
+		lastStatus = resp.TaskStatus
 		switch resp.TaskStatus {
 		case 4: // 完成
 			if resp.FailedCount > 0 {
@@ -505,14 +528,21 @@ func (c *Client) waitTask(opType, taskID string, interval, maxWait time.Duration
 			return errors.New("存在同名文件冲突")
 		case 5, -1: // 取消/异常：明确失败
 			return fmt.Errorf("任务 %s 异常 (status=%d)", taskID, resp.TaskStatus)
-		case 3: // 云端用 3 表示"已受理/处理中"（res_message=成功），操作会异步生效
+		case 3:
+			// 云端用 3 表示"已受理/处理中"（res_message=成功），操作会异步生效。
+			// 不能立即当作成功：受理不代表最终完成，继续轮询直到完成或超时。
 			if resp.FailedCount > 0 {
 				return fmt.Errorf("任务 %s 有 %d 项失败", taskID, resp.FailedCount)
 			}
-			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("task %s timed out", taskID)
+			if lastStatus == 3 {
+				// 期限内一直处于受理中：操作已被云端接受且未报任何失败，
+				// 判失败会让客户端误以为操作没有生效，按已受理返回成功并提示。
+				fmt.Fprintf(os.Stderr, "[cloud189] 任务 %s (type=%s) 受理中未完成，云端将继续异步执行\n", taskID, opType)
+				return nil
+			}
+			return fmt.Errorf("task %s timed out (status=%d)", taskID, lastStatus)
 		}
 		time.Sleep(interval)
 	}
@@ -668,33 +698,65 @@ func objectParentID(o Object) string {
 	return ""
 }
 
+// transferDstLabel 转存日志的目标目录显示名：根目录用可读名称，其余优先显示实际路径，最后回退为 ID。
+func transferDstLabel(dstLabel, dstFolderID string) string {
+	switch dstFolderID {
+	case FamilyRootFolderID:
+		return "家庭云根目录"
+	case RootFolderID:
+		return "个人云根目录"
+	}
+	if dstLabel != "" {
+		return dstLabel
+	}
+	return dstFolderID
+}
+
 // TransferToFamily 把个人云文件/文件夹转存到家庭云目录（copyType=1）。
 // 必须在个人云上下文客户端上调用（个人会话签名）。
 // familyID 为目标家庭 ID；dstFolderID 为家庭云目标目录 ID，家庭云根目录传 FamilyRootFolderID；
-// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）。
-func (c *Client) TransferToFamily(familyID, dstFolderID string, src Object, conflictDealWay int) error {
+// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）；
+// dstLabel 为目标目录的显示名（用于日志，可传空串回退为 ID）。
+func (c *Client) TransferToFamily(familyID, dstFolderID string, src Object, conflictDealWay int, dstLabel string) error {
 	if c.IsFamily() {
 		return errors.New("转存到家庭云必须在个人云上下文发起")
 	}
-	return c.createCrossTransferTask("1", familyID, dstFolderID, src, "", conflictDealWay, false)
+	return c.createCrossTransferTask("1", familyID, dstFolderID, src, "", conflictDealWay, false, dstLabel)
 }
 
 // TransferToPersonal 把家庭云文件/文件夹转存到个人云目录（copyType=2）。
 // 必须在家庭云上下文客户端上调用（家庭会话签名）。
 // familyID 为所属家庭 ID；dstFolderID 为个人云目标目录 ID（个人云根目录为 -11）；
 // srcParentID 为源对象父目录 ID，家庭云根目录下的对象传空串（内部会尝试从对象提取）；
-// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）。
-func (c *Client) TransferToPersonal(familyID, srcParentID, dstFolderID string, src Object, conflictDealWay int) error {
+// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）；
+// dstLabel 为目标目录的显示名（用于日志，可传空串回退为 ID）。
+func (c *Client) TransferToPersonal(familyID, srcParentID, dstFolderID string, src Object, conflictDealWay int, dstLabel string) error {
 	if !c.IsFamily() {
 		return errors.New("转存到个人云必须在家庭云上下文发起")
 	}
-	return c.createCrossTransferTask("2", familyID, dstFolderID, src, srcParentID, conflictDealWay, false)
+	return c.createCrossTransferTask("2", familyID, dstFolderID, src, srcParentID, conflictDealWay, false, dstLabel)
 }
 
 // createCrossTransferTask 创建跨云转存批量任务并等待完成。
 // requireDone=true 时严格等待任务真正完成（status=4，status=3 受理中继续轮询），
 // 供中转上传使用：必须确认复制落地后才能删除家庭云源文件，否则可能与在途复制竞争导致数据丢失。
-func (c *Client) createCrossTransferTask(copyType, familyID, dstFolderID string, src Object, srcParentID string, conflictDealWay int, requireDone bool) error {
+// dstLabel 为目标目录显示名（实际路径），用于日志；空串回退为 ID。
+func (c *Client) createCrossTransferTask(copyType, familyID, dstFolderID string, src Object, srcParentID string, conflictDealWay int, requireDone bool, dstLabel string) (err error) {
+	// copyType=1 个人会话发起（个人云→家庭云）；copyType=2 家庭会话发起（家庭云→个人云）
+	direction := "个人云→家庭云"
+	if copyType == "2" {
+		direction = "家庭云→个人云"
+	}
+	// 失败也统一用 [transfer] 日志输出，与开始/完成行配对，管理端不再重复记录
+	defer func() {
+		if err != nil {
+			if src == nil {
+				fmt.Fprintf(os.Stderr, "[transfer] 转存失败: 原因=%s\n", err)
+			} else {
+				fmt.Fprintf(os.Stderr, "[transfer] 转存失败(%s): %s 原因=%s\n", direction, src.GetName(), err)
+			}
+		}
+	}()
 	if src == nil || src.GetID() == "" {
 		return errors.New("源对象不存在")
 	}
@@ -704,7 +766,8 @@ func (c *Client) createCrossTransferTask(copyType, familyID, dstFolderID string,
 	if err := c.ensureLogin(); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "[transfer] 跨云转存开始: %s (copyType=%s, familyId=%s, 目标目录=%s)\n", src.GetName(), copyType, familyID, dstFolderID)
+	fmt.Fprintf(os.Stderr, "[transfer] 转存开始(%s): %s (familyId=%s, 目标目录=%s)\n",
+		direction, src.GetName(), familyID, transferDstLabel(dstLabel, dstFolderID))
 	item := crossTaskItem{FileID: src.GetID(), FileName: src.GetName()}
 	if src.IsDir() {
 		item.IsFolder = 1
@@ -741,7 +804,7 @@ func (c *Client) createCrossTransferTask(copyType, familyID, dstFolderID string,
 	if err := c.waitCrossTask(copyType, familyID, dstFolderID, resp.TaskID, conflictDealWay, requireDone, time.Second, 10*time.Minute); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "[transfer] 跨云转存完成: %s\n", src.GetName())
+	fmt.Fprintf(os.Stderr, "[transfer] 转存完成(%s): %s\n", direction, src.GetName())
 	return nil
 }
 

@@ -17,6 +17,11 @@ import (
 // 例如：http://<NAS>:5255/家庭云/
 const familyPrefix = "家庭云"
 
+// shadowRecheckInterval 是「个人云根目录已有同名真实目录」检测的刷新周期。
+// 用户可能在进程运行期间通过天翼 App 新建真实的「家庭云」文件夹，
+// 检测结果不能终生有效，否则写入会被永久路由到虚拟家庭云目录。
+const shadowRecheckInterval = 5 * time.Minute
+
 // MultiFileSystem 把个人云作为 WebDAV 根，并挂载一个虚拟的「家庭云」子目录。
 // 个人云与家庭云使用独立的云盘客户端，文件树和缓存互不污染。
 type MultiFileSystem struct {
@@ -26,8 +31,9 @@ type MultiFileSystem struct {
 	familyTried   bool
 	familyEpoch   uint64 // 每次重置递增，丢弃网络调用期间的旧派生结果
 	familyProvide func() *cloud189.Client
-	shadowChecked bool
-	shadowed      bool // 个人云根目录已有同名「家庭云」真实目录
+	shadowChecked    bool
+	shadowed         bool // 个人云根目录已有同名「家庭云」真实目录
+	shadowCheckedAt  time.Time
 }
 
 // NewMultiFileSystem 个人云作为根；familyProvider 按需返回家庭云客户端。
@@ -49,6 +55,7 @@ func (m *MultiFileSystem) ResetFamily() {
 	m.familyEpoch++
 	m.shadowChecked = false
 	m.shadowed = false
+	m.shadowCheckedAt = time.Time{}
 	m.familyMu.Unlock()
 }
 
@@ -110,9 +117,9 @@ func (m *MultiFileSystem) familyVirtualEnabled() bool {
 		return false
 	}
 	m.familyMu.Lock()
-	checked, shadowed, epoch := m.shadowChecked, m.shadowed, m.familyEpoch
+	checked, shadowed, epoch, at := m.shadowChecked, m.shadowed, m.familyEpoch, m.shadowCheckedAt
 	m.familyMu.Unlock()
-	if checked {
+	if checked && time.Since(at) < shadowRecheckInterval {
 		return !shadowed
 	}
 
@@ -138,10 +145,9 @@ func (m *MultiFileSystem) familyVirtualEnabled() bool {
 		m.familyMu.Unlock()
 		return false
 	}
-	if !m.shadowChecked {
-		m.shadowed = shadow
-		m.shadowChecked = true
-	}
+	m.shadowed = shadow
+	m.shadowChecked = true
+	m.shadowCheckedAt = time.Now()
 	shadowed = m.shadowed
 	m.familyMu.Unlock()
 	return !shadowed

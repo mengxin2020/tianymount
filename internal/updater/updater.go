@@ -383,11 +383,12 @@ func Apply(target string) (Result, error) {
 			return 0, err
 		}
 		defer res.Body.Close()
-		var reader io.Reader = res.Body
-		if asset.Size > 0 {
-			reader = io.LimitReader(res.Body, asset.Size+1)
+		limit := asset.Size
+		if limit <= 0 {
+			// 元数据缺失大小时也必须限制下载体，防止异常/恶意响应写满磁盘
+			limit = maxAssetSize
 		}
-		return io.Copy(io.MultiWriter(fpk, hasher), reader)
+		return io.Copy(io.MultiWriter(fpk, hasher), io.LimitReader(res.Body, limit+1))
 	}
 	written, err := download(proxied)
 	if err != nil && proxied != asset.BrowserDownloadURL {
@@ -409,6 +410,9 @@ func Apply(target string) (Result, error) {
 	}
 	if asset.Size > 0 && written != asset.Size {
 		return Result{}, fmt.Errorf("更新包大小不符: 得到 %d 字节，期望 %d 字节", written, asset.Size)
+	}
+	if asset.Size <= 0 && written > maxAssetSize {
+		return Result{}, fmt.Errorf("更新包过大: %d 字节", written)
 	}
 	if err := verifyDigest(asset.Digest, hasher.Sum(nil)); err != nil {
 		return Result{}, err

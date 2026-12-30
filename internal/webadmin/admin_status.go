@@ -153,11 +153,20 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, errors.New("请填写账号和密码"))
 		return
 	}
+	// 与管理端自身登录一致：按 来源IP+天翼账号 限流，防止已认证用户无限暴力尝试
+	// 天翼账号密码（过频尝试还可能触发云端风控锁定账号）。
+	limitKey := adminClientIP(r) + "\x00" + req.Username
+	if ok, wait := a.loginAllowed(limitKey); !ok {
+		respondErr(w, http.StatusTooManyRequests,
+			fmt.Errorf("尝试过于频繁，请 %d 秒后再试", int(wait.Seconds())+1))
+		return
+	}
 	// 先取消仍在轮询的二维码，再发起密码登录，缩小旧扫码覆盖新账号的窗口
 	a.mu.Lock()
 	a.cancelQRFlow()
 	a.mu.Unlock()
 	if err := a.client.PasswordLogin(req.Username, req.Password, strings.TrimSpace(req.VCode)); err != nil {
+		a.recordLoginFailure(limitKey)
 		a.mu.Lock()
 		a.status = "error"
 		a.errMsg = err.Error()
@@ -165,6 +174,7 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
+	a.clearLoginFailures(limitKey)
 	a.mu.Lock()
 	a.status = "success"
 	a.errMsg = ""

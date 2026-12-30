@@ -336,25 +336,50 @@ func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool
 				fmt.Fprintf(os.Stderr, "[upload] 家庭云状态确认不可用，继续提交由服务端校验: %s\n", name)
 			}
 		} else {
+			// 数据 PUT 已成功，状态查询接口偶发网络错误不应导致整体失败（数据已在云端）。
+			// 与家庭云分支一致：查询失败降级为继续提交，完整性由 commit 结果保证。
+			// 仅当服务端明确回报字节数不足超时（lastErr==nil）才判上传超时。
 			deadline := time.Now().Add(15 * time.Minute)
+			confirmed := false
+			var lastErr error
+			var lastSize int64
+			consecutiveErrs := 0
 			for {
 				var status struct {
 					Size int64 `json:"size"`
 				}
-				_, err := c.get(APIURL+"/getUploadFileStatus.action", Params{
+				_, e := c.get(APIURL+"/getUploadFileStatus.action", Params{
 					"uploadFileId": fmt.Sprint(create.UploadFileID),
 					"resumePolicy": "1",
 				}, &status)
-				if err != nil {
-					return nil, fmt.Errorf("查询上传状态失败: %w", err)
-				}
-				if status.Size >= size {
-					break
+				if e == nil {
+					lastErr = nil
+					consecutiveErrs = 0
+					lastSize = status.Size
+					if status.Size >= size {
+						confirmed = true
+						break
+					}
+				} else {
+					lastErr = e
+					consecutiveErrs++
+					// 连续多次网络错误说明接口暂不可用：数据 PUT 已成功，
+					// 没必要等满整个 deadline 再降级，立即转交 commit 由服务端校验。
+					if consecutiveErrs >= 3 {
+						break
+					}
 				}
 				if time.Now().After(deadline) {
-					return nil, fmt.Errorf("上传超时：已上传 %d / %d 字节", status.Size, size)
+					break
 				}
 				time.Sleep(500 * time.Millisecond)
+			}
+			if !confirmed {
+				if lastErr != nil {
+					fmt.Fprintf(os.Stderr, "[upload] 个人云状态确认不可用，继续提交由服务端校验: %s (%v)\n", name, lastErr)
+				} else {
+					return nil, fmt.Errorf("上传超时：已上传 %d / %d 字节", lastSize, size)
+				}
 			}
 		}
 	}
@@ -395,7 +420,12 @@ func (c *Client) putFileData(rawURL, localPath string, size int64, uploadFileID 
 	}
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequest(http.MethodPut, u.String(), f)
+	// 全局上传限速：WebDAV / FUSE / 管理端上传共用同一个带宽额度
+	var src io.Reader = f
+	if ul := c.uploadLimiter(); ul != nil {
+		src = &throttledReader{r: f, limiter: ul}
+	}
+	req, err := http.NewRequest(http.MethodPut, u.String(), src)
 	if err != nil {
 		return err
 	}
@@ -584,7 +614,8 @@ func (c *Client) uploadViaFamilyTransfer(localPath, name, dstDirID string, overw
 	if name == "" {
 		name = filepath.Base(localPath)
 	}
-	fmt.Fprintf(os.Stderr, "[transfer] 中转上传开始: %s → 家庭云中转目录 → 个人云目标目录 %s\n", name, dstDirID)
+	dstLabel := c.PathOfID(dstDirID)
+	fmt.Fprintf(os.Stderr, "[transfer] 中转上传开始: %s → 家庭云中转目录 → 个人云目标目录 %s\n", name, transferDstLabel(dstLabel, dstDirID))
 	familyID, err := c.resolveFamilyID()
 	if err != nil {
 		return nil, fmt.Errorf("中转上传需要家庭云: %w", err)
@@ -614,7 +645,7 @@ func (c *Client) uploadViaFamilyTransfer(localPath, name, dstDirID string, overw
 		dealWay = ConflictDealWaySkip
 	}
 	src := &File{ID: res.File.ID, Name: res.File.Name, Size: res.File.Size, MD5: res.File.MD5}
-	if err := fam.createCrossTransferTask("2", familyID, dstDirID, src, transferDirID, dealWay, true); err != nil {
+	if err := fam.createCrossTransferTask("2", familyID, dstDirID, src, transferDirID, dealWay, true, dstLabel); err != nil {
 		return nil, fmt.Errorf("家庭云转存到个人云失败（家庭云源文件已保留）: %w", err)
 	}
 

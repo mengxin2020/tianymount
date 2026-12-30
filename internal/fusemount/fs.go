@@ -315,7 +315,9 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	}
 	objs, err := cachedList(n.client, n.getID())
 	if err != nil {
-		objs = nil
+		// 目录列表失败是网络/API 错误，不能吞掉后报 ENOENT：
+		// 内核会把短暂抖动当成"文件已被删除"，正在播放/同步的文件会中断。
+		return nil, syscall.EIO
 	}
 	var found cloud189.Object
 	for _, obj := range objs {
@@ -327,7 +329,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if found == nil {
 		obj, e := n.client.GetByPath(childPathOf(n, name))
 		if e != nil {
-			return nil, syscall.ENOENT
+			if errors.Is(e, cloud189.ErrChildNotFound) {
+				return nil, syscall.ENOENT
+			}
+			return nil, syscall.EIO
 		}
 		found = obj
 	}
@@ -435,6 +440,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if err != nil {
 		return nil, nil, 0, syscall.EIO
 	}
+	wf.parent = n
 	invalidateDirCache(n.client, parentID)
 	// 新文件还没有云端 id，临时用路径派生 inode；上传成功后 id 变化但 ino 保持不变，
 	// fillAttr/StableAttr 始终一致。
@@ -609,6 +615,7 @@ func (f *openFile) Release(ctx context.Context) syscall.Errno {
 type createFile struct {
 	client *cloud189.Client
 	owner  *node
+	parent *node // Create 场景记录父节点，上传失败时用于清理残留的空 inode
 	name   string
 	dirID  string
 	path   string
@@ -697,6 +704,17 @@ func (w *createFile) doUploadLocked() syscall.Errno {
 	res, err := w.client.UploadFromPath(w.tmp.Name(), w.name, dirID, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[fuse] 上传 %s 失败: %v\n", w.name, err)
+		// 新建文件的首次上传失败：云端不存在该文件，
+		// 把残留的空 inode（id=""）从父目录移除，避免后续读取
+		// 以空 fileID 调 DownloadFrom 必然 EIO。
+		if w.owner != nil && w.parent != nil {
+			w.owner.mu.Lock()
+			fresh := w.owner.id == ""
+			w.owner.mu.Unlock()
+			if fresh {
+				w.parent.RmChild(w.name)
+			}
+		}
 		return syscall.EIO
 	}
 	w.uploaded = true

@@ -444,6 +444,14 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
         <p class="hint">打开本页面只需输入密码，不需要账号。管理端不允许关闭密码保护；忘记密码可 SSH 到 NAS 编辑配置文件中的 admin_pass 字段。</p>
       </form>
 
+      <form class="card" id="formRate">
+        <div class="card-head"><h2>上传/下载限速</h2><span class="hint">保存后立即生效</span></div>
+        <label>下载限速<input id="setRateDown" placeholder="如 10MB/s，留空或 0 表示不限速"></label>
+        <label>上传限速<input id="setRateUp" placeholder="如 5MB/s，留空或 0 表示不限速"></label>
+        <div class="row"><button class="btn" type="submit" id="btnSaveRate">保存</button></div>
+        <p class="hint">限制 WebDAV、FUSE、网页端全部流量的总速度，多任务并行时共享限速额度。支持 KB/s、MB/s 单位，如 512KB/s、10MB/s。</p>
+      </form>
+
       <div class="card" id="updateCard">
         <div class="card-head"><h2>在线更新</h2><span class="hint" id="updateState">未检查</span></div>
         <div class="kv" id="updateInfo"></div>

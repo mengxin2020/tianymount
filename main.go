@@ -158,6 +158,7 @@ func loginCmd(args []string) {
 		return
 	}
 	fmt.Println("请使用天翼云盘 App 扫描下面的二维码，并在手机上确认登录：")
+	var prevQR string
 	onQR := func(content string) error {
 		// 终端二维码
 		qr, err := qrcode.New(content, qrcode.Medium)
@@ -166,9 +167,19 @@ func loginCmd(args []string) {
 		}
 		fmt.Println(qr.ToString(false))
 		fmt.Println("二维码内容:", content)
-		// 同时保存为 PNG，方便在服务器上用其他工具扫码
-		pngPath := filepath.Join(os.TempDir(), "tianyi-qrcode.png")
+		// 同时保存为 PNG，方便在服务器上用其他工具扫码。
+		// 使用随机临时文件名：固定路径可预测，多用户机器上可能被抢占或预创建。
+		f, ferr := os.CreateTemp(os.TempDir(), "tianyi-qrcode-*.png")
+		if ferr != nil {
+			return nil
+		}
+		pngPath := f.Name()
+		f.Close()
 		if err := qrcode.WriteFile(content, qrcode.Medium, 512, pngPath); err == nil {
+			if prevQR != "" {
+				os.Remove(prevQR) // 二维码刷新时清理上一张，避免残留
+			}
+			prevQR = pngPath
 			fmt.Println("二维码图片:", pngPath)
 		}
 		return nil
@@ -383,7 +394,9 @@ func webdavCmd(args []string) {
 			fmt.Fprintln(os.Stderr, "监听 Unix Socket 失败:", err)
 			os.Exit(1)
 		}
-		// 飞牛网关工作进程可能与应用不是同一用户；不要给 0777。
+		// 飞牛网关工作进程可能与应用不是同一用户，0666 是网关模式必需的；
+		// 这允许任意本地用户连接本 Socket，安全边界由管理端密码保护兜底。
+		// 若部署在单用户环境，可自行收紧为 0660。
 		if err := os.Chmod(*socketPath, 0o666); err != nil {
 			fmt.Fprintln(os.Stderr, "设置 Socket 权限失败:", err)
 		}

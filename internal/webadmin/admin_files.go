@@ -265,6 +265,16 @@ func (a *Admin) batchTransfer(w http.ResponseWriter, r *http.Request, copyOp boo
 	respondOK(w, map[string]interface{}{"results": results})
 }
 
+// transferFailLog 输出 [transfer] 格式的转存失败日志。
+// 转存请求（无论成败）不再记录管理端日志行，统一由 [transfer] 日志承载。
+func transferFailLog(dir, name, reason string) {
+	if name != "" {
+		fmt.Fprintf(os.Stderr, "[transfer] 转存失败(%s): %s 原因=%s\n", dir, name, reason)
+	} else {
+		fmt.Fprintf(os.Stderr, "[transfer] 转存失败: 原因=%s\n", reason)
+	}
+}
+
 // apiTransfer 跨云转存：space=personal 把个人云文件转存到家庭云（copyType=1），
 // space=family 把家庭云文件转存到个人云（copyType=2）。
 // 两个方向都要求已启用家庭云；dst 留空表示对方空间根目录。
@@ -273,11 +283,18 @@ func (a *Admin) batchTransfer(w http.ResponseWriter, r *http.Request, copyOp boo
 func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 	space := r.URL.Query().Get("space")
 	fid := r.URL.Query().Get("family_id")
+	transferDir := "个人云→家庭云"
+	if space == "family" {
+		transferDir = "家庭云→个人云"
+	}
 	if !a.client.FamilyEnabled() {
-		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用，请先在概览页启用家庭云"))
+		err := errors.New("家庭云未启用，请先在概览页启用家庭云")
+		transferFailLog("", "", err.Error())
+		respondErr(w, http.StatusForbidden, err)
 		return
 	}
 	if err := a.checkWritable(); err != nil {
+		transferFailLog("", "", err.Error())
 		respondErr(w, http.StatusForbidden, err)
 		return
 	}
@@ -287,6 +304,7 @@ func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 		Dst   string   `json:"dst"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
+		transferFailLog("", "", err.Error())
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -295,7 +313,9 @@ func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 		paths = []string{req.Path}
 	}
 	if len(paths) == 0 {
-		respondErr(w, http.StatusBadRequest, errors.New("未指定要转存的文件"))
+		err := errors.New("未指定要转存的文件")
+		transferFailLog("", "", err.Error())
+		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
 	dst := normPath(req.Dst)
@@ -308,7 +328,9 @@ func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 		dstCl = a.clientForSpace("family", fid)
 	}
 	if srcCl == nil || dstCl == nil || srcCl == dstCl {
-		respondErr(w, http.StatusBadGateway, errors.New("跨云转存上下文不可用，请确认已启用家庭云"))
+		err := errors.New("跨云转存上下文不可用，请确认已启用家庭云")
+		transferFailLog("", "", err.Error())
+		respondErr(w, http.StatusBadGateway, err)
 		return
 	}
 	_, familyID := srcCl.SpaceConfig()
@@ -320,24 +342,34 @@ func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 	for _, p := range paths {
 		p = normPath(p)
 		if p == "" {
+			transferFailLog(transferDir, "", "不能转存根目录")
 			results = append(results, opResult{Path: p, Error: "不能转存根目录"})
 			continue
 		}
+		// 日志里显示文件名而不是完整路径
+		name := p
+		if idx := strings.LastIndex(p, "/"); idx >= 0 {
+			name = p[idx+1:]
+		}
 		if err := a.checkFilePath(srcCl, p); err != nil {
+			transferFailLog(transferDir, name, err.Error())
 			results = append(results, opResult{Path: p, Error: err.Error()})
 			continue
 		}
 		if err := a.checkFilePath(dstCl, dst); err != nil {
+			transferFailLog(transferDir, name, err.Error())
 			results = append(results, opResult{Path: p, Error: err.Error()})
 			continue
 		}
 		srcObj, err := srcCl.GetByPath(p)
 		if err != nil {
+			transferFailLog(transferDir, name, err.Error())
 			results = append(results, opResult{Path: p, Error: err.Error()})
 			continue
 		}
 		dstID, err := dstCl.GetIDByPath(dst)
 		if err != nil {
+			transferFailLog(transferDir, name, fmt.Sprintf("目标目录不可用: %v", err))
 			results = append(results, opResult{Path: p, Error: fmt.Sprintf("目标目录不可用: %v", err)})
 			continue
 		}
@@ -349,18 +381,21 @@ func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			srcParentID, perr := srcCl.GetIDByPath(parentPath)
 			if perr != nil {
+				transferFailLog(transferDir, name, perr.Error())
 				results = append(results, opResult{Path: p, Error: perr.Error()})
 				continue
 			}
-			err = srcCl.TransferToPersonal(familyID, srcParentID, dstID, srcObj, cloud189.ConflictDealWayError)
+			// 目标目录显示名：优先从目标客户端路径缓存反查实际路径，便于日志阅读
+			err = srcCl.TransferToPersonal(familyID, srcParentID, dstID, srcObj, cloud189.ConflictDealWayError, dstCl.PathOfID(dstID))
 		} else {
 			// 个人云 → 家庭云：个人会话发起；家庭云根目录目标 ID 用 "0"
 			if dstID == "" {
 				dstID = cloud189.FamilyRootFolderID
 			}
-			err = srcCl.TransferToFamily(familyID, dstID, srcObj, cloud189.ConflictDealWayError)
+			err = srcCl.TransferToFamily(familyID, dstID, srcObj, cloud189.ConflictDealWayError, dstCl.PathOfID(dstID))
 		}
 		if err != nil {
+			// 失败详情已由 cloud189 内部输出 [transfer] 转存失败日志，这里不重复
 			results = append(results, opResult{Path: p, Error: err.Error()})
 		} else {
 			results = append(results, opResult{Path: p, OK: true, Msg: "已转存"})
@@ -489,12 +524,22 @@ func (a *Admin) apiDownload(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, errors.New("暂不支持下载文件夹"))
 		return
 	}
+	// 先建立下载流（获取直链 + 打开 CDN 响应体），所有可能失败的操作
+	// 都必须在写响应头之前完成；否则失败时无法再改状态码，
+	// 客户端只能收到空文件或截断文件。
+	body, err := cl.DownloadFrom(obj.GetID(), 0)
+	if err != nil {
+		respondErr(w, http.StatusBadGateway, fmt.Errorf("获取下载直链失败: %w", err))
+		return
+	}
+	defer body.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": obj.GetName()}))
 	if size := obj.GetSize(); size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
-	if err := cl.Download(obj.GetID(), w); err != nil {
+	if _, err := io.Copy(w, body); err != nil {
+		// 流式中途失败：已声明的 Content-Length 未写满，HTTP 客户端可据此感知截断
 		fmt.Fprintln(os.Stderr, "[admin] download", p, "failed:", err)
 	}
 }

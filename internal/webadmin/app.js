@@ -821,6 +821,8 @@
       $('#setAdminPass').value = '';
       $('#setAdminPass').placeholder = d.admin_locked ? '已启用，留空不修改' : '未启用';
       $('#btnAdminLogout').hidden = !d.admin_locked;
+      $('#setRateDown').value = d.rate_limit_download || '';
+      $('#setRateUp').value = d.rate_limit_upload || '';
       $('#settingsInfo').innerHTML =
         '<div><span>配置文件</span><code>' + esc(d.config_path || '—') + '</code></div>'
         + '<div><span>日志文件</span><code>' + esc(d.log_file || '未配置') + '</code></div>'
@@ -916,6 +918,21 @@
       } else {
         loadSettings();
       }
+    }).catch(function (e) { toast(e.message, true); })
+      .then(function () { btn.disabled = false; });
+  });
+
+  $('#formRate').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = $('#btnSaveRate');
+    btn.disabled = true;
+    post('/_admin/api/settings', {
+      scope: 'limits',
+      rate_limit_download: $('#setRateDown').value,
+      rate_limit_upload: $('#setRateUp').value
+    }).then(function (d) {
+      toast(d.msg || '已保存');
+      loadSettings();
     }).catch(function (e) { toast(e.message, true); })
       .then(function () { btn.disabled = false; });
   });

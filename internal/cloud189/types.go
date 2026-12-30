@@ -68,6 +68,11 @@ type Config struct {
 	// 再自动转存到个人云目标目录，成功后删除家庭云源文件（需同时启用家庭云）。
 	FamilyTransfer bool `json:"family_transfer,omitempty"`
 
+	// RateLimit* 全局下载/上传限速（如 "10MB/s"、"512KB/s"；空或 0 表示不限速）。
+	// 限制 WebDAV / FUSE / 网页端全部流量的总速度，多任务并行时共享额度。
+	RateLimitDownload string `json:"rate_limit_download,omitempty"`
+	RateLimitUpload   string `json:"rate_limit_upload,omitempty"`
+
 	// FUSE 挂载配置（网页端管理）
 	FuseMountPoint string `json:"fuse_mount_point,omitempty"`
 	FuseAllowOther bool   `json:"fuse_allow_other,omitempty"`
