@@ -66,6 +66,20 @@ var skipAdminQueries = map[string]bool{
 	"/_admin/api/qr.png": true, // 扫码时高频轮询
 }
 
+// adminPath 归一化管理端请求路径。飞牛统一网关模式下网关把完整原始路径
+// /app/<应用名>/_admin/... 转发给 Socket，而 accessLog 包在网关前缀剥离的
+// 外层，看到的路径带前缀；统一剥离到 /_admin 开头，保证操作分类与
+// 高频轮询跳过逻辑在直连模式和网关模式下行为一致。
+func adminPath(p string) string {
+	if strings.HasPrefix(p, "/_admin") {
+		return p
+	}
+	if i := strings.Index(p, "/_admin"); i > 0 {
+		return p[i:]
+	}
+	return p
+}
+
 // 查询类请求按「方法+路径+来源+状态」限频，避免系统自带探测/前端轮询刷屏；写操作不受限
 var dedup = struct {
 	sync.Mutex
@@ -207,7 +221,7 @@ func accessLog(kind string, next http.Handler) http.Handler {
 		}
 		// 跨云转存的进度（开始/完成/失败原因）已由 [transfer] 日志统一输出，
 		// 管理端不再记录该请求的任何日志行（成功与失败都不记）。
-		if kind == logKindAdmin && r.URL.Path == "/_admin/api/transfer" {
+		if kind == logKindAdmin && adminPath(r.URL.Path) == "/_admin/api/transfer" {
 			return
 		}
 		if tooFrequent(kind, r, status) {
@@ -256,16 +270,17 @@ func accessLog(kind string, next http.Handler) http.Handler {
 
 func classifyOp(kind string, r *http.Request) (string, bool) {
 	if kind == logKindAdmin {
-		name := adminOpNames[r.URL.Path]
+		p := adminPath(r.URL.Path)
+		name := adminOpNames[p]
 		if name == "" {
 			return "管理页请求", true
 		}
-		if r.Method == http.MethodGet && skipAdminQueries[r.URL.Path] {
+		if r.Method == http.MethodGet && skipAdminQueries[p] {
 			return name, false
 		}
 		// 跨云转存的进度（开始/完成/失败细节）已由 [transfer] 日志逐条输出，
 		// 成功时不再重复记一条管理端请求日志；失败时仍由异常分支记录。
-		if r.URL.Path == "/_admin/api/transfer" {
+		if p == "/_admin/api/transfer" {
 			return name, false
 		}
 		return name, true

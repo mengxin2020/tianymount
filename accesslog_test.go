@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -58,5 +59,38 @@ func TestRedactQueryHidesSecrets(t *testing.T) {
 	want := "path=家庭云&access_token=***&pass=***&x=1"
 	if got != want {
 		t.Fatalf("redactQuery = %q, want %q", got, want)
+	}
+}
+
+func TestAdminPathStripsGatewayPrefix(t *testing.T) {
+	cases := map[string]string{
+		"/_admin/api/status":                    "/_admin/api/status",
+		"/app/tianymount/_admin/api/status":     "/_admin/api/status",
+		"/app/custom/_admin/api/status":         "/_admin/api/status",
+		"/app/tianymount/_admin/":               "/_admin/",
+		"/app/tianymount/favicon.ico":           "/app/tianymount/favicon.ico",
+		"/_admin":                               "/_admin",
+	}
+	for in, want := range cases {
+		if got := adminPath(in); got != want {
+			t.Errorf("adminPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// 飞牛统一网关模式下 accessLog 看到的路径带 /app/<应用名> 前缀，
+// 高频轮询（status/logs/qr.png/auth）同样必须跳过，否则每 10 秒刷一条日志。
+func TestClassifyOpSkipsPollingUnderGatewayPrefix(t *testing.T) {
+	for _, path := range []string{
+		"/_admin/api/status",
+		"/app/tianymount/_admin/api/status",
+	} {
+		op, record := classifyOp(logKindAdmin, httptest.NewRequest(http.MethodGet, path, nil))
+		if record {
+			t.Errorf("classifyOp(%q) record = true, want false (应跳过轮询日志)", path)
+		}
+		if op != "查询运行状态" {
+			t.Errorf("classifyOp(%q) op = %q, want 查询运行状态", path, op)
+		}
 	}
 }
