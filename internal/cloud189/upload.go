@@ -106,14 +106,20 @@ func casSliceMD5(localPath string, size int64, _ string) (string, error) {
 	return slice, err
 }
 
+// casUploadBase CAS 秒传接口基地址（包级变量便于测试替换，与 APIURL 同模式）。
+var (
+	casPersonalBase = "https://upload.cloud.189.cn/person"
+	casFamilyBase   = "https://upload.cloud.189.cn/family"
+)
+
 // tryCASRapidUpload 按 OpenList 189pc 的 CAS 流程尝试秒传：
 // initMultiUpload → checkTransSecond → commitMultiUploadFile。
 // 失败时返回 error，由调用方回退到旧的 createUploadFile 上传流程。
 func (c *Client) tryCASRapidUpload(name, dstDirID string, size int64, fileMD5, sliceMD5 string, overwrite bool) (*UploadResult, error) {
 	fileMD5 = strings.ToUpper(fileMD5)
-	base := "https://upload.cloud.189.cn/person"
+	base := casPersonalBase
 	if c.IsFamily() {
-		base = "https://upload.cloud.189.cn/family"
+		base = casFamilyBase
 	}
 	opType := "1"
 	if overwrite {
@@ -202,6 +208,12 @@ func (c *Client) tryCASRapidUpload(name, dstDirID string, size int64, fileMD5, s
 
 // UploadFromPath 上传本地文件（已在磁盘上，无需再次落盘）
 func (c *Client) UploadFromPath(localPath, name, dstDirID string, overwrite bool) (*UploadResult, error) {
+	// 上传中转（对齐 OpenList 189pc 的 FamilyTransfer，用于绕过个人云上传限制）：
+	// 开启后个人云上传先传家庭云中转目录，再自动转存到个人云目标目录，成功后删除家庭源文件。
+	// 网页端 / WebDAV / FUSE 的上传都汇聚到本方法，此处挂钩即可覆盖全部上传路径。
+	if c.familyTransferActive() {
+		return c.uploadViaFamilyTransfer(localPath, name, dstDirID, overwrite)
+	}
 	if err := c.ensureLogin(); err != nil {
 		return nil, err
 	}
@@ -468,4 +480,166 @@ func (c *Client) UploadPath(localPath, remoteDir string, overwrite bool) (*Uploa
 		return nil, err
 	}
 	return c.UploadFromPath(localPath, filepath.Base(localPath), dirID, overwrite)
+}
+
+// ---- 上传中转（个人云上传 → 家庭云中转 → 转存回个人云）----
+
+// FamilyTransferFolderName 家庭云根目录下的上传中转目录名。
+const FamilyTransferFolderName = "FamilyTransferFolder"
+
+// familyTransferActive 中转上传是否对本次上传生效：
+// 开关打开、家庭云已启用，且当前是个人云上下文（直传家庭云不走中转）。
+func (c *Client) familyTransferActive() bool {
+	if c.IsFamily() {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.FamilyTransfer && c.cfg.FamilyEnabled
+}
+
+// EnsureFamilyTransferFolder 确保家庭云根目录下的中转目录存在（开启中转开关时调用）。
+// 实际新建时记录日志；目录已存在则直接复用。
+func (c *Client) EnsureFamilyTransferFolder() error {
+	if c.IsFamily() {
+		return errors.New("请在个人云上下文调用")
+	}
+	familyID, err := c.resolveFamilyID()
+	if err != nil {
+		return err
+	}
+	fam := c.ForSpace("family", familyID)
+	id, created, err := fam.ensureTransferFolder()
+	if err != nil {
+		return err
+	}
+	if created {
+		fmt.Fprintf(os.Stderr, "[transfer] 已创建家庭云中转目录: %s (id=%s)\n", FamilyTransferFolderName, id)
+	}
+	return nil
+}
+
+// resolveFamilyID 解析当前账号的家庭云 ID：优先用配置值，为空时取账号下第一个家庭。
+func (c *Client) resolveFamilyID() (string, error) {
+	c.mu.RLock()
+	fid := c.cfg.FamilyID
+	// 派生客户端（如全局家庭模式下的 personalCLI）的 cfg.FamilyID 会被 ForSpace 清空，
+	// 回退到主配置中用户设置的家庭 ID，避免多家庭账号误选"第一个家庭"。
+	if fid == "" && c.rootCfg != nil {
+		fid = c.rootCfg.FamilyID
+	}
+	c.mu.RUnlock()
+	if fid != "" {
+		return fid, nil
+	}
+	families, err := c.FamilyList()
+	if err != nil {
+		return "", err
+	}
+	if len(families) == 0 {
+		return "", errors.New("账号下没有家庭云")
+	}
+	return fmt.Sprint(families[0].FamilyID), nil
+}
+
+// ensureTransferFolder 确保家庭云根目录下的中转目录存在。
+// 返回目录 ID 与是否实际新建；已存在（含缓存命中）直接复用，不记日志。
+func (c *Client) ensureTransferFolder() (string, bool, error) {
+	if id, ok := c.cachedPath(FamilyTransferFolderName); ok {
+		return id, false, nil
+	}
+	if obj, err := c.findChild(c.RootID(), FamilyTransferFolderName); err == nil {
+		id := obj.GetID()
+		c.cachePath(FamilyTransferFolderName, id)
+		return id, false, nil
+	} else if !errors.Is(err, ErrChildNotFound) {
+		return "", false, err
+	}
+	if err := c.Mkdir(FamilyTransferFolderName); err != nil {
+		return "", false, err
+	}
+	id, err := c.GetIDByPath(FamilyTransferFolderName)
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+// deleteBatchFile 按文件 ID 发起批量删除并等待完成，用于清理中转源文件。
+func (c *Client) deleteBatchFile(fileID, name string) error {
+	taskID, err := c.batchTask("DELETE", []batchTaskItem{{FileID: fileID, FileName: name, IsFolder: 0}}, "")
+	if err != nil {
+		return err
+	}
+	return c.waitTask("DELETE", taskID, 400*time.Millisecond, 5*time.Minute)
+}
+
+// uploadViaFamilyTransfer 中转上传：
+// 1) 上传到家庭云中转目录（覆盖语义，同名残留直接替换）；
+// 2) 从家庭云转存到个人云目标目录（按 overwrite 语义处理同名冲突；严格等待任务完成）；
+// 3) 确认个人云中已存在文件后，才删除家庭云源文件（未确认前保留源文件，杜绝转存未落地就被删导致的数据丢失）；
+// 4) 返回个人云中新文件的真实 ID/大小（FUSE 依赖）。
+// 任一步失败时家庭云源文件保留，下次同名上传会覆盖它（自愈）。
+func (c *Client) uploadViaFamilyTransfer(localPath, name, dstDirID string, overwrite bool) (*UploadResult, error) {
+	if name == "" {
+		name = filepath.Base(localPath)
+	}
+	fmt.Fprintf(os.Stderr, "[transfer] 中转上传开始: %s → 家庭云中转目录 → 个人云目标目录 %s\n", name, dstDirID)
+	familyID, err := c.resolveFamilyID()
+	if err != nil {
+		return nil, fmt.Errorf("中转上传需要家庭云: %w", err)
+	}
+	fam := c.ForSpace("family", familyID)
+
+	// 1) 确保中转目录存在（开关开启时已创建过，这里惰性兜底，不记创建日志）
+	transferDirID, _, err := fam.ensureTransferFolder()
+	if err != nil {
+		return nil, fmt.Errorf("创建家庭云中转目录失败: %w", err)
+	}
+
+	// 2) 上传到家庭云中转目录
+	res, err := fam.UploadFromPath(localPath, name, transferDirID, true)
+	if err != nil {
+		return nil, fmt.Errorf("上传到家庭云中转目录失败: %w", err)
+	}
+	how := "普通上传"
+	if res.Rapid {
+		how = "秒传"
+	}
+	fmt.Fprintf(os.Stderr, "[transfer] 已上传到家庭云中转目录: %s (%d 字节, %s)\n", name, res.File.Size, how)
+
+	// 3) 转存到个人云目标目录（严格等待：status=3 受理中继续轮询，直到任务真正完成）
+	dealWay := ConflictDealWayOverwrite
+	if !overwrite {
+		dealWay = ConflictDealWaySkip
+	}
+	src := &File{ID: res.File.ID, Name: res.File.Name, Size: res.File.Size, MD5: res.File.MD5}
+	if err := fam.createCrossTransferTask("2", familyID, dstDirID, src, transferDirID, dealWay, true); err != nil {
+		return nil, fmt.Errorf("家庭云转存到个人云失败（家庭云源文件已保留）: %w", err)
+	}
+
+	// 4) 确认个人云中已有文件（带重试，覆盖服务端短暂的数据一致性延迟）；
+	//    未确认前不删除家庭云源文件，避免"源已删、副本未落地"的数据丢失
+	var obj Object
+	for attempt := 0; ; attempt++ {
+		c.invalidateListCache()
+		obj, err = c.findChild(dstDirID, name)
+		if err == nil {
+			break
+		}
+		if attempt >= 2 {
+			return nil, fmt.Errorf("转存已完成但个人云中未找到 %s（家庭云源文件已保留，可重试上传）: %w", name, err)
+		}
+		time.Sleep(time.Second)
+	}
+
+	// 5) 删除家庭云源文件
+	if err := fam.deleteBatchFile(res.File.ID, res.File.Name); err != nil {
+		fmt.Fprintf(os.Stderr, "[upload] 删除家庭云中转源文件失败: %s (%v)\n", res.File.Name, err)
+	} else {
+		fmt.Fprintf(os.Stderr, "[transfer] 已删除家庭云源文件: %s\n", res.File.Name)
+	}
+
+	// 6) 返回个人云中新文件的真实 ID/大小
+	return &UploadResult{File: File{ID: obj.GetID(), Name: obj.GetName(), Size: obj.GetSize()}, Rapid: res.Rapid, Uploaded: res.Uploaded}, nil
 }

@@ -36,6 +36,7 @@ func (a *Admin) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"webdav_enabled":      a.client.WebDAVEnabled(),
 		"dav_port":            a.webDAVPort(),
 		"family_enabled":      a.client.FamilyEnabled(),
+		"family_transfer":     a.client.FamilyTransfer(),
 		"file_root":           fileRoot,
 		"file_root_read_only": fileReadOnly,
 		"admin_locked":        a.client.AdminPassword() != "",

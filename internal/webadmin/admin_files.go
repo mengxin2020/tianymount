@@ -265,6 +265,110 @@ func (a *Admin) batchTransfer(w http.ResponseWriter, r *http.Request, copyOp boo
 	respondOK(w, map[string]interface{}{"results": results})
 }
 
+// apiTransfer 跨云转存：space=personal 把个人云文件转存到家庭云（copyType=1），
+// space=family 把家庭云文件转存到个人云（copyType=2）。
+// 两个方向都要求已启用家庭云；dst 留空表示对方空间根目录。
+// 转存请求由源空间客户端发起（copyType=1 用个人会话、copyType=2 用家庭会话签名），
+// 目标目录 ID 由对方空间的客户端解析。
+func (a *Admin) apiTransfer(w http.ResponseWriter, r *http.Request) {
+	space := r.URL.Query().Get("space")
+	fid := r.URL.Query().Get("family_id")
+	if !a.client.FamilyEnabled() {
+		respondErr(w, http.StatusForbidden, errors.New("家庭云未启用，请先在概览页启用家庭云"))
+		return
+	}
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return
+	}
+	var req struct {
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
+		Dst   string   `json:"dst"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		respondErr(w, http.StatusBadRequest, err)
+		return
+	}
+	paths := req.Paths
+	if len(paths) == 0 && req.Path != "" {
+		paths = []string{req.Path}
+	}
+	if len(paths) == 0 {
+		respondErr(w, http.StatusBadRequest, errors.New("未指定要转存的文件"))
+		return
+	}
+	dst := normPath(req.Dst)
+
+	srcCl := a.clientForSpace(space, fid)
+	var dstCl *cloud189.Client
+	if space == "family" {
+		dstCl = a.clientForSpace("personal", "")
+	} else {
+		dstCl = a.clientForSpace("family", fid)
+	}
+	if srcCl == nil || dstCl == nil || srcCl == dstCl {
+		respondErr(w, http.StatusBadGateway, errors.New("跨云转存上下文不可用，请确认已启用家庭云"))
+		return
+	}
+	_, familyID := srcCl.SpaceConfig()
+	if familyID == "" {
+		_, familyID = dstCl.SpaceConfig()
+	}
+
+	results := make([]opResult, 0, len(paths))
+	for _, p := range paths {
+		p = normPath(p)
+		if p == "" {
+			results = append(results, opResult{Path: p, Error: "不能转存根目录"})
+			continue
+		}
+		if err := a.checkFilePath(srcCl, p); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		if err := a.checkFilePath(dstCl, dst); err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		srcObj, err := srcCl.GetByPath(p)
+		if err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+			continue
+		}
+		dstID, err := dstCl.GetIDByPath(dst)
+		if err != nil {
+			results = append(results, opResult{Path: p, Error: fmt.Sprintf("目标目录不可用: %v", err)})
+			continue
+		}
+		if space == "family" {
+			// 家庭云 → 个人云：家庭会话发起；家庭根目录下的对象父 ID 允许为空
+			parentPath := ""
+			if idx := strings.LastIndex(p, "/"); idx >= 0 {
+				parentPath = p[:idx]
+			}
+			srcParentID, perr := srcCl.GetIDByPath(parentPath)
+			if perr != nil {
+				results = append(results, opResult{Path: p, Error: perr.Error()})
+				continue
+			}
+			err = srcCl.TransferToPersonal(familyID, srcParentID, dstID, srcObj, cloud189.ConflictDealWayError)
+		} else {
+			// 个人云 → 家庭云：个人会话发起；家庭云根目录目标 ID 用 "0"
+			if dstID == "" {
+				dstID = cloud189.FamilyRootFolderID
+			}
+			err = srcCl.TransferToFamily(familyID, dstID, srcObj, cloud189.ConflictDealWayError)
+		}
+		if err != nil {
+			results = append(results, opResult{Path: p, Error: err.Error()})
+		} else {
+			results = append(results, opResult{Path: p, OK: true, Msg: "已转存"})
+		}
+	}
+	respondOK(w, map[string]interface{}{"results": results})
+}
+
 func (a *Admin) apiUpload(w http.ResponseWriter, r *http.Request) {
 	cl := a.clientFor(r)
 	if !cl.IsLoggedIn() {

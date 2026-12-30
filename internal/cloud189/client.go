@@ -561,6 +561,22 @@ func (c *Client) SetFamilyEnabled(enabled bool) error {
 	return err
 }
 
+// FamilyTransfer 上传中转开关（原始配置值；需家庭云启用后才实际生效）
+func (c *Client) FamilyTransfer() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg.FamilyTransfer
+}
+
+// SetFamilyTransfer 保存上传中转开关
+func (c *Client) SetFamilyTransfer(enabled bool) error {
+	c.mu.Lock()
+	c.cfg.FamilyTransfer = enabled
+	err := c.cfg.Save()
+	c.mu.Unlock()
+	return err
+}
+
 // FileSettings 读取统一根目录与只读设置
 func (c *Client) FileSettings() (root string, readOnly bool) {
 	c.mu.RLock()

@@ -315,6 +315,8 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
           <div class="bar"><i id="famQuotaBar"></i></div>
         </div>
         <label class="check inline" style="margin-top:14px"><input type="checkbox" id="setFamilyEnabled"> 启用家庭云（关闭后隐藏家庭云文件、挂载与 WebDAV 目录）</label>
+        <label class="check inline family-only" style="margin-top:14px" hidden><input type="checkbox" id="setFamilyTransfer"> 上传中转（绕过个人云上传限制）</label>
+        <p class="hint family-only" hidden style="margin:6px 0 0">开启后，网页端、WebDAV、FUSE 的所有上传会先传到家庭云根目录自动创建的 <code>FamilyTransferFolder</code> 中转文件夹，再自动转存到个人云上传时选择的目标目录，成功后删除家庭云源文件。转存失败时家庭云源文件会保留，下次同名上传会覆盖它；直传家庭云的上传不受影响。</p>
         <div class="row" style="margin-top:14px">
           <button class="btn ghost" id="btnRefresh" type="button">刷新状态</button>
           <button class="btn danger ghost" id="btnLogout" type="button">退出登录</button>

@@ -64,6 +64,9 @@ type Config struct {
 	FamilyEnabled bool `json:"family_enabled,omitempty"`
 	// 家庭云 ID（家庭云模式下必填，可从 getFamilyList.action 获取）
 	FamilyID string `json:"family_id,omitempty"`
+	// FamilyTransfer 上传中转：开启后个人云上传先传家庭云中转目录，
+	// 再自动转存到个人云目标目录，成功后删除家庭云源文件（需同时启用家庭云）。
+	FamilyTransfer bool `json:"family_transfer,omitempty"`
 
 	// FUSE 挂载配置（网页端管理）
 	FuseMountPoint string `json:"fuse_mount_point,omitempty"`

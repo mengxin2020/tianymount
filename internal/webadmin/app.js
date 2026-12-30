@@ -126,6 +126,8 @@
       applyFamilyVisibility();
       state.fileReadOnly = !!d.file_root_read_only;
       applyReadOnlyState();
+      var ftBox = $('#setFamilyTransfer');
+      if (ftBox) ftBox.checked = !!d.family_transfer;
     }
     state.loggedIn = !!d.logged_in;
     state.fileRoot = String(d.file_root || '').replace(/^\/+|\/+$/g, '');
@@ -301,6 +303,20 @@
     }).then(function () { box.disabled = false; state.pendingSettings = false; });
   });
 
+  // 上传中转开关：开启时服务端会先在家庭云根目录创建中转文件夹，失败则开关不生效
+  $('#setFamilyTransfer').addEventListener('change', function () {
+    var box = this;
+    var enabled = box.checked;
+    box.disabled = true;
+    state.pendingSettings = true;
+    post('/_admin/api/settings', { scope: 'family', family_transfer: enabled }).then(function () {
+      toast(enabled ? '已开启上传中转，家庭云中转文件夹已就绪' : '已关闭上传中转');
+    }).catch(function (e) {
+      box.checked = !enabled;
+      toast(e.message, true);
+    }).then(function () { box.disabled = false; state.pendingSettings = false; });
+  });
+
   $('#btnLogout').addEventListener('click', function () {
     if (!confirm('退出后 WebDAV 将无法访问天翼云盘，确定退出？')) return;
     post('/_admin/api/logout').then(function () {
@@ -404,7 +420,7 @@
       ev.preventDefault();
       var it = self.items[Number(t.getAttribute('data-i'))]; if (!it) return;
       var full = joinPath(self.path, it.name), act = t.getAttribute('data-act');
-      if (state.fileReadOnly && (act === 'rename' || act === 'move' || act === 'delete')) {
+      if (state.fileReadOnly && (act === 'rename' || act === 'move' || act === 'delete' || act === 'transfer')) {
         toast('目录为只读，不能修改文件', true); return;
       }
       if (act === 'open') { self.openDir(full); return; }
@@ -421,6 +437,25 @@
         var dst = prompt('移动到目录（留空表示根目录）：', '/'); if (dst === null) return;
         post('/_admin/api/move?space=' + encodeURIComponent(self.space), { path: full, dst: dst }).then(function (d) {
           var r = (d.results || [])[0] || {}; if (r.ok) { toast('已移动'); self.load(); } else toast(r.error || '移动失败', true);
+        }).catch(function (e) { toast(e.message, true); });
+        return;
+      }
+      if (act === 'transfer') {
+        // 跨云转存：个人云 → 家庭云 / 家庭云 → 个人云（云端直转，不消耗本机流量）。
+        // 按钮仅在家庭云启用时渲染（family-only），这里静默兜底，不弹错误提示。
+        if (!state.familyEnabled) return;
+        var targetName = self.space === 'personal' ? '家庭云' : '个人云';
+        var tdst = prompt('转存到' + targetName + '的目录（留空表示' + targetName + '根目录）：', '/');
+        if (tdst === null) return;
+        post('/_admin/api/transfer?space=' + encodeURIComponent(self.space), { path: full, dst: tdst }).then(function (d) {
+          var r = (d.results || [])[0] || {};
+          if (r.ok) {
+            toast('已转存到' + targetName);
+            self.load();
+            // 目标空间列表同步刷新（guard 已清全部缓存，重新拉取即为最新）
+            var other = panels[self.space === 'personal' ? 'family' : 'personal'];
+            if (other && state.familyEnabled) other.load();
+          } else toast(r.error || '转存失败', true);
         }).catch(function (e) { toast(e.message, true); });
         return;
       }
@@ -486,6 +521,9 @@
       if (!virtualDir && !state.fileReadOnly) {
         actions += '<button class="mini" data-act="rename" data-i="' + i + '">重命名</button>';
         actions += '<button class="mini" data-act="move" data-i="' + i + '">移动</button>';
+        // 跨云转存按钮：个人云行显示「转家庭云」，家庭云行显示「转个人云」。
+        // 带 family-only 类，由 applyFamilyVisibility 按家庭云开关统一显隐。
+        actions += '<button class="mini family-only" data-act="transfer" data-i="' + i + '">' + (self.space === 'personal' ? '转家庭云' : '转个人云') + '</button>';
         actions += '<button class="mini danger" data-act="delete" data-i="' + i + '">删除</button>';
       }
       rows.push('<tr><td class="c-check">' + (virtualDir ? '' : '<input type="checkbox" data-check="' + i + '"' + checked + '>') + '</td>'
@@ -496,6 +534,8 @@
     });
     this.body.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="5" class="loading">空目录</td></tr>';
     this.E('empty').hidden = rows.length > 0;
+    // 新渲染的行包含 .family-only 转存按钮，需按家庭云开关重新应用显隐
+    applyFamilyVisibility();
   };
 
   Panel.prototype.openDir = function (p) {

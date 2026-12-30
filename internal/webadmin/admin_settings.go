@@ -22,6 +22,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 			"webdav_enabled":      a.client.WebDAVEnabled(),
 			"dav_port":            a.webDAVPort(),
 			"family_enabled":      a.client.FamilyEnabled(),
+			"family_transfer":     a.client.FamilyTransfer(),
 			"file_root":           fileRoot,
 			"file_root_read_only": fileReadOnly,
 			"admin_locked":        a.client.AdminPassword() != "",
@@ -41,6 +42,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		ClearWebDAVPass bool   `json:"clear_webdav_pass"`
 		WebDAVEnabled   *bool  `json:"webdav_enabled"`
 		FamilyEnabled   *bool  `json:"family_enabled"`
+		FamilyTransfer  *bool  `json:"family_transfer"`
 		AdminPass       string `json:"admin_pass"`
 		ClearAdminPass  bool   `json:"clear_admin_pass"`
 		FileRoot        string `json:"file_root"`
@@ -98,6 +100,19 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 				a.onFamilyChange(*req.FamilyEnabled)
 			}
 		}
+		if req.FamilyTransfer != nil {
+			if *req.FamilyTransfer {
+				// 开启中转：先在家庭云根目录创建中转目录，失败则不保存开关，让问题立即暴露
+				if err := a.client.EnsureFamilyTransferFolder(); err != nil {
+					respondErr(w, http.StatusBadGateway, fmt.Errorf("创建家庭云中转目录失败: %w", err))
+					return
+				}
+			}
+			if err := a.client.SetFamilyTransfer(*req.FamilyTransfer); err != nil {
+				respondErr(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
 	case "admin":
 		// 管理端不允许无密码访问：清空密码会把自己锁在门外，直接拒绝。
 		if req.ClearAdminPass {
@@ -126,6 +141,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		"webdav_enabled":      a.client.WebDAVEnabled(),
 		"dav_port":            a.webDAVPort(),
 		"family_enabled":      a.client.FamilyEnabled(),
+		"family_transfer":     a.client.FamilyTransfer(),
 		"file_root":           fileRoot,
 		"file_root_read_only": fileReadOnly,
 	})

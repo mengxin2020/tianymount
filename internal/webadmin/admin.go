@@ -109,9 +109,10 @@ func (a *Admin) ResetSpaceClients() {
 	}
 }
 
-func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
-	space := r.URL.Query().Get("space")
-	fid := r.URL.Query().Get("family_id")
+// clientForSpace 按云空间返回对应客户端。
+// personal 返回个人云上下文；family 返回家庭云上下文（fid 为空时依次回退：
+// 全局配置的家庭 ID → 账号下第一个家庭）。
+func (a *Admin) clientForSpace(space, fid string) *cloud189.Client {
 	if space != "family" {
 		// 显式个人云：无论当前全局配置是什么，都派生个人云上下文
 		if a.client.IsFamily() {
@@ -143,6 +144,12 @@ func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
 		a.familyCLIID = fid
 	}
 	return a.familyCLI
+}
+
+// clientFor 按请求的 space 参数返回对应云空间的客户端。
+// 未指定或 personal 用主客户端派生的个人云上下文；family 用家庭云上下文。
+func (a *Admin) clientFor(r *http.Request) *cloud189.Client {
+	return a.clientForSpace(r.URL.Query().Get("space"), r.URL.Query().Get("family_id"))
 }
 
 func New(c *cloud189.Client, version string) *Admin {
@@ -229,6 +236,7 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("/_admin/api/delete", a.guard(postOnly(a.apiDelete)))
 	mux.HandleFunc("/_admin/api/move", a.guard(postOnly(a.apiMove)))
 	mux.HandleFunc("/_admin/api/copy", a.guard(postOnly(a.apiCopy)))
+	mux.HandleFunc("/_admin/api/transfer", a.guard(postOnly(a.apiTransfer)))
 	mux.HandleFunc("/_admin/api/upload", a.guard(postOnly(a.apiUpload)))
 	mux.HandleFunc("/_admin/api/download", a.guard(a.apiDownload))
 	mux.HandleFunc("/_admin/api/settings", a.guard(a.apiSettings))

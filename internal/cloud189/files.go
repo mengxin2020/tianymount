@@ -8,8 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/go-resty/resty/v2"
 )
 
 // cachePath 写入路径缓存，带 TTL 与容量上限（按写入时间淘汰最旧项）。
@@ -621,6 +624,250 @@ func (c *Client) Copy(srcPath, dstDirPath string) error {
 	}
 	c.invalidateListCache()
 	return nil
+}
+
+// ---- 跨云转存（个人云 ⇄ 家庭云）----
+//
+// 官方批量任务接口用 copyType 区分转存方向，两个方向对会话签名的要求不同：
+//   - copyType=1 个人云 → 家庭云：必须用个人会话签名发起（家庭会话会报 App Not Exist），
+//     轮询 checkBatchTask 不带 familyId；
+//   - copyType=2 家庭云 → 个人云：必须用家庭会话签名发起，
+//     轮询 checkBatchTask 需带 familyId 查询参数，且 taskInfos 携带 srcParentId。
+
+// FamilyRootFolderID 家庭云根目录在批量任务接口中的目标目录 ID。
+const FamilyRootFolderID = "0"
+
+// 跨云转存同名冲突处理策略（与官方客户端 dealWay 取值一致）。
+const (
+	ConflictDealWayError     = 0 // 冲突时报错（默认）
+	ConflictDealWaySkip      = 1 // 冲突时跳过：保留目标已有文件
+	ConflictDealWayKeepBoth  = 2 // 冲突时保留两者：服务端自动重命名
+	ConflictDealWayOverwrite = 3 // 冲突时覆盖目标文件
+)
+
+// crossTaskItem 跨云转存批量任务项。
+type crossTaskItem struct {
+	FileID      string `json:"fileId"`
+	FileName    string `json:"fileName"`
+	IsFolder    int    `json:"isFolder"`
+	SrcParentID string `json:"srcParentId,omitempty"`
+}
+
+// objectParentID 提取列表对象携带的服务端父目录 ID（未知类型返回空串）。
+func objectParentID(o Object) string {
+	switch v := o.(type) {
+	case *File:
+		return v.ParentID
+	case *Folder:
+		return v.ParentID
+	case *newFile:
+		return v.ParentID.String()
+	case *newFolder:
+		return v.ParentID.String()
+	}
+	return ""
+}
+
+// TransferToFamily 把个人云文件/文件夹转存到家庭云目录（copyType=1）。
+// 必须在个人云上下文客户端上调用（个人会话签名）。
+// familyID 为目标家庭 ID；dstFolderID 为家庭云目标目录 ID，家庭云根目录传 FamilyRootFolderID；
+// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）。
+func (c *Client) TransferToFamily(familyID, dstFolderID string, src Object, conflictDealWay int) error {
+	if c.IsFamily() {
+		return errors.New("转存到家庭云必须在个人云上下文发起")
+	}
+	return c.createCrossTransferTask("1", familyID, dstFolderID, src, "", conflictDealWay, false)
+}
+
+// TransferToPersonal 把家庭云文件/文件夹转存到个人云目录（copyType=2）。
+// 必须在家庭云上下文客户端上调用（家庭会话签名）。
+// familyID 为所属家庭 ID；dstFolderID 为个人云目标目录 ID（个人云根目录为 -11）；
+// srcParentID 为源对象父目录 ID，家庭云根目录下的对象传空串（内部会尝试从对象提取）；
+// conflictDealWay 为同名冲突处理策略（见 ConflictDealWay* 常量）。
+func (c *Client) TransferToPersonal(familyID, srcParentID, dstFolderID string, src Object, conflictDealWay int) error {
+	if !c.IsFamily() {
+		return errors.New("转存到个人云必须在家庭云上下文发起")
+	}
+	return c.createCrossTransferTask("2", familyID, dstFolderID, src, srcParentID, conflictDealWay, false)
+}
+
+// createCrossTransferTask 创建跨云转存批量任务并等待完成。
+// requireDone=true 时严格等待任务真正完成（status=4，status=3 受理中继续轮询），
+// 供中转上传使用：必须确认复制落地后才能删除家庭云源文件，否则可能与在途复制竞争导致数据丢失。
+func (c *Client) createCrossTransferTask(copyType, familyID, dstFolderID string, src Object, srcParentID string, conflictDealWay int, requireDone bool) error {
+	if src == nil || src.GetID() == "" {
+		return errors.New("源对象不存在")
+	}
+	if familyID == "" {
+		return errors.New("缺少家庭云 ID，请先在概览页启用家庭云")
+	}
+	if err := c.ensureLogin(); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[transfer] 跨云转存开始: %s (copyType=%s, familyId=%s, 目标目录=%s)\n", src.GetName(), copyType, familyID, dstFolderID)
+	item := crossTaskItem{FileID: src.GetID(), FileName: src.GetName()}
+	if src.IsDir() {
+		item.IsFolder = 1
+	}
+	if copyType == "2" {
+		if srcParentID == "" {
+			srcParentID = objectParentID(src)
+		}
+		item.SrcParentID = srcParentID
+	}
+	taskInfos, err := json.Marshal([]crossTaskItem{item})
+	if err != nil {
+		return err
+	}
+	form := map[string]string{
+		"type":      "COPY",
+		"taskInfos": string(taskInfos),
+		"familyId":  familyID,
+		"copyType":  copyType,
+	}
+	if dstFolderID != "" {
+		form["targetFolderId"] = dstFolderID
+	}
+	var resp struct {
+		ResCode int    `json:"res_code"`
+		TaskID  string `json:"taskId"`
+	}
+	if _, err := c.postForm(APIURL+"/batch/createBatchTask.action", form, &resp); err != nil {
+		return err
+	}
+	if resp.TaskID == "" {
+		return fmt.Errorf("创建转存任务失败: res_code=%d", resp.ResCode)
+	}
+	if err := c.waitCrossTask(copyType, familyID, dstFolderID, resp.TaskID, conflictDealWay, requireDone, time.Second, 10*time.Minute); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[transfer] 跨云转存完成: %s\n", src.GetName())
+	return nil
+}
+
+// waitCrossTask 轮询跨云转存任务状态，语义与 waitTask 一致；
+// 区别在于 copyType=2（家庭会话任务）的 checkBatchTask 需带 familyId 查询参数。
+// conflictDealWay > 0 时同名冲突按策略自动处理（最多 5 次，防止服务端持续报冲突时循环打 API），
+// 否则冲突直接报错。requireDone=true 时 status=3（受理中）继续轮询直到真正完成。
+func (c *Client) waitCrossTask(copyType, familyID, dstFolderID, taskID string, conflictDealWay int, requireDone bool, interval, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	resolves := 0
+	for {
+		var resp struct {
+			ResCode     int    `json:"res_code"`
+			TaskStatus  int    `json:"taskStatus"`
+			TaskID      string `json:"taskId"`
+			FailedCount int    `json:"failedCount"`
+		}
+		form := map[string]string{"type": "COPY", "taskId": taskID}
+		var err error
+		if copyType == "2" {
+			_, err = c.request(APIURL+"/batch/checkBatchTask.action", http.MethodPost, Params{"familyId": familyID}, &resp, func(r *resty.Request) {
+				r.SetFormData(form)
+			})
+		} else {
+			_, err = c.postForm(APIURL+"/batch/checkBatchTask.action", form, &resp)
+		}
+		if err != nil {
+			return err
+		}
+		// 必须在 switch 之前检查：下面的完成/冲突/失败分支都会提前 return，
+		// 放在后面会让业务错误被误判成成功。
+		if resp.ResCode != 0 {
+			return fmt.Errorf("查询转存任务 %s 失败: res_code=%d", taskID, resp.ResCode)
+		}
+		switch resp.TaskStatus {
+		case 4: // 完成
+			if resp.FailedCount > 0 {
+				return fmt.Errorf("转存任务有 %d 项失败", resp.FailedCount)
+			}
+			return nil
+		case 2: // 目标目录存在同名冲突
+			if conflictDealWay <= ConflictDealWayError {
+				return errors.New("目标目录存在同名文件，请重命名后重试")
+			}
+			resolves++
+			if resolves > 5 {
+				return errors.New("转存冲突反复出现，已中止（请检查目标目录中的同名文件）")
+			}
+			// 按策略处理冲突后继续轮询任务状态
+			if err := c.resolveCrossConflict(copyType, familyID, taskID, dstFolderID, conflictDealWay); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "[transfer] 转存冲突已按策略处理: dealWay=%d\n", conflictDealWay)
+		case 5, -1: // 取消/异常：明确失败
+			return fmt.Errorf("转存任务 %s 异常 (status=%d)", taskID, resp.TaskStatus)
+		case 3: // 云端用 3 表示"已受理/处理中"（res_message=成功），操作会异步生效
+			if resp.FailedCount > 0 {
+				return fmt.Errorf("转存任务 %s 有 %d 项失败", taskID, resp.FailedCount)
+			}
+			if requireDone {
+				// 严格模式（中转上传）：受理中不算完成，继续轮询直到 status=4，
+				// 确保后续删除家庭源文件时复制已真正落地
+				break
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("转存任务 %s 超时", taskID)
+		}
+		time.Sleep(interval)
+	}
+}
+
+// resolveCrossConflict 按官方客户端流程处理转存同名冲突：
+// getConflictTaskInfo 取冲突清单 → manageBatchTask 携带 dealWay 逐项裁决 → 任务继续执行。
+func (c *Client) resolveCrossConflict(copyType, familyID, taskID, dstFolderID string, dealWay int) error {
+	var conflicts struct {
+		ResCode   int    `json:"res_code"`
+		TaskInfos []struct {
+			FileID   FlexString `json:"fileId"`
+			FileName string     `json:"fileName"`
+			IsFolder int        `json:"isFolder"`
+		} `json:"taskInfos"`
+	}
+	form := map[string]string{"type": "COPY", "taskId": taskID}
+	var err error
+	if copyType == "2" {
+		_, err = c.request(APIURL+"/batch/getConflictTaskInfo.action", http.MethodPost, Params{"familyId": familyID}, &conflicts, func(r *resty.Request) {
+			r.SetFormData(form)
+		})
+	} else {
+		_, err = c.postForm(APIURL+"/batch/getConflictTaskInfo.action", form, &conflicts)
+	}
+	if err != nil {
+		return err
+	}
+	if len(conflicts.TaskInfos) == 0 {
+		return errors.New("服务端未返回冲突文件信息")
+	}
+	payload := make([]map[string]any, 0, len(conflicts.TaskInfos))
+	for _, item := range conflicts.TaskInfos {
+		payload = append(payload, map[string]any{
+			"fileId":   item.FileID.String(),
+			"fileName": item.FileName,
+			"isFolder": item.IsFolder,
+			"dealWay":  dealWay,
+		})
+	}
+	infos, merr := json.Marshal(payload)
+	if merr != nil {
+		return merr
+	}
+	manage := map[string]string{
+		"taskId":         taskID,
+		"type":           "COPY",
+		"targetFolderId": dstFolderID,
+		"taskInfos":      string(infos),
+	}
+	if copyType == "2" {
+		_, err = c.request(APIURL+"/batch/manageBatchTask.action", http.MethodPost, Params{"familyId": familyID}, nil, func(r *resty.Request) {
+			r.SetFormData(manage)
+		})
+	} else {
+		_, err = c.postForm(APIURL+"/batch/manageBatchTask.action", manage, nil)
+	}
+	return err
 }
 
 // SpaceUsage 一个云空间的使用量
