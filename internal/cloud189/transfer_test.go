@@ -123,7 +123,7 @@ func TestTransferToFamilyUsesPersonalSession(t *testing.T) {
 
 	c, _ := newTransferTestClient(t, srv.URL)
 	src := &newFile{ID: "f-1", Name: "movie.mp4", ParentID: "p-1"}
-	if err := c.TransferToFamily("10086", FamilyRootFolderID, src, ConflictDealWayError); err != nil {
+	if err := c.TransferToFamily("10086", FamilyRootFolderID, src, ConflictDealWayError, ""); err != nil {
 		t.Fatalf("TransferToFamily: %v", err)
 	}
 
@@ -153,7 +153,7 @@ func TestTransferToPersonalUsesFamilySession(t *testing.T) {
 	_, fam := newTransferTestClient(t, srv.URL)
 	// srcParentID 传空串：应回退为对象自带的服务端父目录 ID
 	src := &newFile{ID: "f-2", Name: "photo.jpg", ParentID: "fp-9"}
-	if err := fam.TransferToPersonal("10086", "", "200", src, ConflictDealWayError); err != nil {
+	if err := fam.TransferToPersonal("10086", "", "200", src, ConflictDealWayError, ""); err != nil {
 		t.Fatalf("TransferToPersonal: %v", err)
 	}
 
@@ -181,7 +181,7 @@ func TestTransferFolderCarriesIsFolder(t *testing.T) {
 
 	c, _ := newTransferTestClient(t, srv.URL)
 	src := &newFolder{ID: "d-1", Name: "相册", ParentID: "p-1"}
-	if err := c.TransferToFamily("10086", "300", src, ConflictDealWayError); err != nil {
+	if err := c.TransferToFamily("10086", "300", src, ConflictDealWayError, ""); err != nil {
 		t.Fatalf("TransferToFamily: %v", err)
 	}
 	items := decodeTaskItems(t, m.createSnapshot()[0].TaskInfos)
@@ -196,7 +196,7 @@ func TestTransferConflictReported(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := newTransferTestClient(t, srv.URL)
-	err := c.TransferToFamily("10086", "0", &newFile{ID: "f-3", Name: "dup.txt"}, ConflictDealWayError)
+	err := c.TransferToFamily("10086", "0", &newFile{ID: "f-3", Name: "dup.txt"}, ConflictDealWayError, "")
 	if err == nil || !strings.Contains(err.Error(), "同名") {
 		t.Fatalf("conflict error = %v, want 同名 conflict", err)
 	}
@@ -212,7 +212,7 @@ func TestTransferConflictResolvedWithDealWay(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := newTransferTestClient(t, srv.URL)
-	if err := c.TransferToFamily("10086", "200", &newFile{ID: "f-4", Name: "dup.txt"}, ConflictDealWayOverwrite); err != nil {
+	if err := c.TransferToFamily("10086", "200", &newFile{ID: "f-4", Name: "dup.txt"}, ConflictDealWayOverwrite, ""); err != nil {
 		t.Fatalf("TransferToFamily with overwrite policy: %v", err)
 	}
 	if m.manageCalls != 1 {
@@ -233,10 +233,10 @@ func TestTransferConflictResolvedWithDealWay(t *testing.T) {
 func TestTransferContextGuards(t *testing.T) {
 	c := &Client{mu: &sync.RWMutex{}, cfg: &Config{}}
 	fam := c.ForSpace("family", "10086")
-	if err := fam.TransferToFamily("10086", "0", &newFile{ID: "f"}, ConflictDealWayError); err == nil {
+	if err := fam.TransferToFamily("10086", "0", &newFile{ID: "f"}, ConflictDealWayError, ""); err == nil {
 		t.Fatal("family-context client must not initiate TransferToFamily")
 	}
-	if err := c.TransferToPersonal("10086", "", "200", &newFile{ID: "f"}, ConflictDealWayError); err == nil {
+	if err := c.TransferToPersonal("10086", "", "200", &newFile{ID: "f"}, ConflictDealWayError, ""); err == nil {
 		t.Fatal("personal-context client must not initiate TransferToPersonal")
 	}
 }
@@ -247,7 +247,7 @@ func TestTransferRequiresFamilyID(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := newTransferTestClient(t, srv.URL)
-	err := c.TransferToFamily("", "0", &newFile{ID: "f-5", Name: "x"}, ConflictDealWayError)
+	err := c.TransferToFamily("", "0", &newFile{ID: "f-5", Name: "x"}, ConflictDealWayError, "")
 	if err == nil || !strings.Contains(err.Error(), "家庭云 ID") {
 		t.Fatalf("missing family id error = %v", err)
 	}

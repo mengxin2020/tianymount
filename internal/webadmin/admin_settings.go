@@ -16,6 +16,7 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		user, pass := a.client.WebDAVCredentials()
 		fileRoot, fileReadOnly := a.client.FileSettings()
+		dl, ul := a.client.RateLimits()
 		respondOK(w, map[string]interface{}{
 			"webdav_user":         user,
 			"webdav_pass_set":     pass != "",
@@ -26,6 +27,8 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 			"file_root":           fileRoot,
 			"file_root_read_only": fileReadOnly,
 			"admin_locked":        a.client.AdminPassword() != "",
+			"rate_limit_download": dl,
+			"rate_limit_upload":   ul,
 			"config_path":         cloud189.ConfigPath(),
 			"log_file":            a.logFile,
 		})
@@ -47,6 +50,8 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 		ClearAdminPass  bool   `json:"clear_admin_pass"`
 		FileRoot        string `json:"file_root"`
 		FileReadOnly    bool   `json:"file_root_read_only"`
+		RateLimitDL     string `json:"rate_limit_download"`
+		RateLimitUL     string `json:"rate_limit_upload"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		respondErr(w, http.StatusBadRequest, err)
@@ -112,6 +117,11 @@ func (a *Admin) apiSettings(w http.ResponseWriter, r *http.Request) {
 				respondErr(w, http.StatusInternalServerError, err)
 				return
 			}
+		}
+	case "limits":
+		if err := a.client.SetRateLimits(req.RateLimitDL, req.RateLimitUL); err != nil {
+			respondErr(w, http.StatusBadRequest, err)
+			return
 		}
 	case "admin":
 		// 管理端不允许无密码访问：清空密码会把自己锁在门外，直接拒绝。

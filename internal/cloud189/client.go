@@ -17,19 +17,27 @@ import (
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/time/rate"
 )
 
 // Client 天翼云 API 客户端
 type Client struct {
 	// mu 由 ForSpace 派生的客户端共享：它们共用同一个 *TokenInfo，
 	// 若各用一把锁，刷新 token 时会写同一块内存而产生数据竞争。
-	mu         *sync.RWMutex
-	cfg        *Config
-	rootCfg    *Config // 指向主客户端配置；派生客户端只回写 token 到它，避免污染空间设置
-	token      *TokenInfo
-	client     *resty.Client
-	stream     *http.Client // 无总超时，但连接/响应头有超时，用于大文件上传/下载
-	baseParams *BaseLoginParam
+	mu      *sync.RWMutex
+	cfg     *Config
+	rootCfg *Config // 指向主客户端配置；派生客户端只回写 token 到它，避免污染空间设置
+	token   *TokenInfo
+	client  *resty.Client
+	stream  *http.Client // 无总超时，但连接/响应头有超时，用于大文件上传/下载
+
+	// 全局限速器（原子替换，设置变更后立即生效；nil 表示不限速）。
+	// 指针本体在 New/ForSpace 间共享，保证所有空间上下文（含家庭云中转）
+	// 始终使用同一个限速器实例：SetRateLimits 更新后立即全局生效，
+	// 各派生上下文不会各自懒加载出独立额度导致限速翻倍或失效。
+	dlLimiter *atomic.Pointer[rate.Limiter]
+	ulLimiter *atomic.Pointer[rate.Limiter]
+
 	// PathCache 路径→fileId 缓存（带 TTL 与容量上限）
 	pathCache map[string]pathCacheEntry
 	// DownloadCache fileId→下载直链缓存（FUSE 顺序读/随机 seek 避免每次打 API）
@@ -163,10 +171,16 @@ func New(cfg *Config) (*Client, error) {
 		rootCfg:       cfg,
 		client:        restyClient,
 		stream:        newStreamClient(jar),
+		dlLimiter:     new(atomic.Pointer[rate.Limiter]),
+		ulLimiter:     new(atomic.Pointer[rate.Limiter]),
 		pathCache:     make(map[string]pathCacheEntry),
 		downloadCache: make(map[string]downloadLink),
 		listCache:     make(map[string]listCacheEntry),
 	}
+	// 按启动配置急切初始化限速器（nil=不限速），之后仅由 SetRateLimits 原子替换；
+	// 不做懒加载，避免"指针为 nil"与"已清除限速"两种状态无法区分。
+	c.dlLimiter.Store(newSpeedLimiter(mustParseSpeed(cfg.RateLimitDownload)))
+	c.ulLimiter.Store(newSpeedLimiter(mustParseSpeed(cfg.RateLimitUpload)))
 	// 必须在任何可能提前 return 的 token 刷新之前注册，
 	// 否则缓存统一失效会漏掉该客户端。
 	if cfg.AccessToken != "" {
@@ -207,7 +221,6 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 		mu:            c.mu, // 与主客户端共享锁，保护共享的 token 对象
 		client:        c.client,
 		stream:        c.stream,
-		baseParams:    c.baseParams,
 		pathCache:     make(map[string]pathCacheEntry),
 		downloadCache: make(map[string]downloadLink),
 		listCache:     make(map[string]listCacheEntry),
@@ -224,6 +237,10 @@ func (c *Client) ForSpace(space, familyID string) *Client {
 	}
 	cc.cfg = &cfg
 	cc.rootCfg = c.rootCfg // token 只回写到主配置，避免家庭云副本覆盖全局空间/根目录设置
+	// 限速器全局共享：派生上下文直接复用主客户端的指针，
+	// SetRateLimits 更新后所有空间（含家庭云中转上传）立即生效
+	cc.dlLimiter = c.dlLimiter
+	cc.ulLimiter = c.ulLimiter
 	// 首次登录前派生时主客户端 token 可能为 nil。先创建一个空的共享对象，
 	// 这样登录 applyToken 原地写入后所有已派生客户端立即可见。
 	c.mu.Lock()
@@ -350,6 +367,18 @@ func (c *Client) FamilyList() ([]FamilyInfo, error) {
 	return resp.FamilyInfoResp, nil
 }
 
+// updateConfig 在写锁内修改配置并拍下快照，然后在锁外原子写盘。
+// Config 全是值字段，浅拷贝即完整快照；磁盘 IO 不持锁，
+// 写盘慢时不会阻塞所有并发 API 调用（token 刷新等高频路径不受影响）。
+// 注意 rootCfg：若设置方法只应作用于主配置，调用方自行判断（当前 Set* 仅在主客户端使用）。
+func (c *Client) updateConfig(mutate func(cfg *Config)) error {
+	c.mu.Lock()
+	mutate(c.cfg)
+	snapshot := *c.cfg
+	c.mu.Unlock()
+	return snapshot.Save()
+}
+
 // SetSpace 切换云空间（personal / family:familyId）
 func (c *Client) SetSpace(space, familyID string) error {
 	if space == "" {
@@ -359,11 +388,10 @@ func (c *Client) SetSpace(space, familyID string) error {
 		space = "personal"
 		familyID = ""
 	}
-	c.mu.Lock()
-	c.cfg.CloudSpace = space
-	c.cfg.FamilyID = familyID
-	err := c.cfg.Save()
-	c.mu.Unlock()
+	err := c.updateConfig(func(cfg *Config) {
+		cfg.CloudSpace = space
+		cfg.FamilyID = familyID
+	})
 	// 切换空间后清掉全部缓存，避免混入另一个空间的数据
 	c.clearCaches()
 	return err
@@ -442,11 +470,9 @@ func (c *Client) SetTokens(accessToken, refreshToken string) error {
 	}
 	c.newLoginEpoch() // Token 导入也是一次登录，旧的扫码结果必须作废
 	c.applyToken(TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken})
-	c.mu.Lock()
-	c.cfg.AccessToken, c.cfg.RefreshToken = accessToken, refreshToken
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	if err != nil {
+	if err := c.updateConfig(func(cfg *Config) {
+		cfg.AccessToken, cfg.RefreshToken = accessToken, refreshToken
+	}); err != nil {
 		return err
 	}
 	if accessToken != "" {
@@ -472,8 +498,9 @@ func (c *Client) Logout() error {
 		c.token = nil
 	}
 	c.cfg.AccessToken, c.cfg.RefreshToken = "", ""
-	err := c.cfg.Save()
+	snapshot := *c.cfg
 	c.mu.Unlock()
+	err := snapshot.Save()
 	c.clearCaches()
 	return err
 }
@@ -484,11 +511,9 @@ func (c *Client) SetWebDAVCredentials(user, pass string) error {
 	if user != "" && pass == "" {
 		return errors.New("启用 WebDAV 认证时密码不能为空；如需关闭认证请清空用户名")
 	}
-	c.mu.Lock()
-	c.cfg.WebDAVUser, c.cfg.WebDAVPass = user, pass
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.WebDAVUser, cfg.WebDAVPass = user, pass
+	})
 }
 
 // WebDAVCredentials 读取当前 WebDAV 访问凭据
@@ -501,11 +526,9 @@ func (c *Client) WebDAVCredentials() (user, pass string) {
 // SetAdminPassword 设置管理页面访问密码。管理端不允许空密码；
 // 启动时若配置为空会自动生成随机初始密码并写入配置。
 func (c *Client) SetAdminPassword(pass string) error {
-	c.mu.Lock()
-	c.cfg.AdminPass = pass
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.AdminPass = pass
+	})
 }
 
 // AdminPassword 读取管理页面访问密码
@@ -524,11 +547,9 @@ func (c *Client) WebDAVEnabled() bool {
 
 // SetWebDAVEnabled 启用/关闭 WebDAV 服务
 func (c *Client) SetWebDAVEnabled(enabled bool) error {
-	c.mu.Lock()
-	c.cfg.WebDAVDisabled = !enabled
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.WebDAVDisabled = !enabled
+	})
 }
 
 // FamilyEnabled 当前是否启用家庭云
@@ -542,23 +563,19 @@ func (c *Client) FamilyEnabled() bool {
 // 主客户端始终是个人云上下文（WebDAV/FUSE 的个人云根依赖这一点）；
 // 家庭云通过 ForSpace("family", fid) 派生独立客户端访问。
 func (c *Client) SetFamilyID(fid string) error {
-	c.mu.Lock()
-	c.cfg.FamilyID = fid
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FamilyID = fid
+	})
 }
 
 // SetFamilyEnabled 启用/关闭家庭云。关闭时同时回到个人云上下文。
 func (c *Client) SetFamilyEnabled(enabled bool) error {
-	c.mu.Lock()
-	c.cfg.FamilyEnabled = enabled
-	if !enabled {
-		c.cfg.CloudSpace = ""
-	}
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FamilyEnabled = enabled
+		if !enabled {
+			cfg.CloudSpace = ""
+		}
+	})
 }
 
 // FamilyTransfer 上传中转开关（原始配置值；需家庭云启用后才实际生效）
@@ -570,11 +587,9 @@ func (c *Client) FamilyTransfer() bool {
 
 // SetFamilyTransfer 保存上传中转开关
 func (c *Client) SetFamilyTransfer(enabled bool) error {
-	c.mu.Lock()
-	c.cfg.FamilyTransfer = enabled
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FamilyTransfer = enabled
+	})
 }
 
 // FileSettings 读取统一根目录与只读设置
@@ -593,11 +608,9 @@ func (c *Client) FileReadOnly() bool {
 
 // SetPathSettings 保存目录相关设置
 func (c *Client) SetPathSettings(fileRoot string, readOnly bool) error {
-	c.mu.Lock()
-	c.cfg.FileRootPath, c.cfg.FileRootReadOnly = fileRoot, readOnly
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FileRootPath, cfg.FileRootReadOnly = fileRoot, readOnly
+	})
 }
 
 // FuseSettings 读取 FUSE 挂载配置
@@ -609,11 +622,9 @@ func (c *Client) FuseSettings() (mountPoint string, allowOther, auto bool) {
 
 // SetFuseSettings 保存 FUSE 挂载配置
 func (c *Client) SetFuseSettings(mountPoint string, allowOther, auto bool) error {
-	c.mu.Lock()
-	c.cfg.FuseMountPoint, c.cfg.FuseAllowOther, c.cfg.FuseAuto = mountPoint, allowOther, auto
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FuseMountPoint, cfg.FuseAllowOther, cfg.FuseAuto = mountPoint, allowOther, auto
+	})
 }
 
 // FamilyFuseSettings 家庭云独立挂载配置
@@ -624,11 +635,9 @@ func (c *Client) FamilyFuseSettings() (mountPoint string, allowOther, auto bool)
 }
 
 func (c *Client) SetFamilyFuseSettings(mountPoint string, allowOther, auto bool) error {
-	c.mu.Lock()
-	c.cfg.FamilyFuseMountPoint, c.cfg.FamilyFuseAllowOther, c.cfg.FamilyFuseAuto = mountPoint, allowOther, auto
-	err := c.cfg.Save()
-	c.mu.Unlock()
-	return err
+	return c.updateConfig(func(cfg *Config) {
+		cfg.FamilyFuseMountPoint, cfg.FamilyFuseAllowOther, cfg.FamilyFuseAuto = mountPoint, allowOther, auto
+	})
 }
 
 // applyToken 原地更新 token，保持 ForSpace 派生客户端共享的指针不变。
@@ -660,8 +669,10 @@ func (c *Client) saveTokens() {
 			c.cfg.RefreshToken = cfg.RefreshToken
 		}
 	}
-	_ = cfg.Save()
+	// 拍快照后锁外写盘，磁盘 IO 不阻塞并发 API 调用
+	snapshot := *cfg
 	c.mu.Unlock()
+	_ = snapshot.Save()
 }
 
 // RefreshSession 用 accessToken 换取 sessionKey/sessionSecret
@@ -1079,7 +1090,6 @@ func (c *Client) QRLoginWithContext(ctx context.Context, onQRCode func(qrContent
 	if err != nil {
 		return err
 	}
-	c.baseParams = param
 	var qr qrParam
 	// 官方登录页与参考实现都用 GET + query 传 appId，并带 lt/reqId 请求头；
 	// 之前用 POST FormData 在部分网络环境下服务端不返回 uuid。

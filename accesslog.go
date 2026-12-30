@@ -48,6 +48,7 @@ var adminOpNames = map[string]string{
 	"/_admin/api/settings":       "修改设置",
 	"/_admin/api/logs":           "查看日志",
 	"/_admin/api/logs/clear":     "清空日志",
+	"/_admin/api/transfer":       "跨云转存",
 	"/_admin/api/browse":         "浏览本地目录",
 	"/_admin/api/fuse":           "查询挂载状态",
 	"/_admin/api/fuse/mount":     "FUSE 挂载",
@@ -204,6 +205,11 @@ func accessLog(kind string, next http.Handler) http.Handler {
 		if !record && status < 400 {
 			return
 		}
+		// 跨云转存的进度（开始/完成/失败原因）已由 [transfer] 日志统一输出，
+		// 管理端不再记录该请求的任何日志行（成功与失败都不记）。
+		if kind == logKindAdmin && r.URL.Path == "/_admin/api/transfer" {
+			return
+		}
 		if tooFrequent(kind, r, status) {
 			return
 		}
@@ -255,6 +261,11 @@ func classifyOp(kind string, r *http.Request) (string, bool) {
 			return "管理页请求", true
 		}
 		if r.Method == http.MethodGet && skipAdminQueries[r.URL.Path] {
+			return name, false
+		}
+		// 跨云转存的进度（开始/完成/失败细节）已由 [transfer] 日志逐条输出，
+		// 成功时不再重复记一条管理端请求日志；失败时仍由异常分支记录。
+		if r.URL.Path == "/_admin/api/transfer" {
 			return name, false
 		}
 		return name, true

@@ -361,6 +361,10 @@ func (fs *FileSystem) resolve(name string) (cloud189.Object, error) {
 		}
 		objs, e := fs.cachedDirList(parentID)
 		if e != nil {
+			// 目录列表失败（网络/API 错误）时降级到逐级 API 解析，
+			// 但必须记录降级原因，避免网络错误被掩盖成"文件不存在"；
+			// 降级后 GetByPath 若仍失败，其错误（含 ErrChildNotFound 判定）如实上抛。
+			fmt.Fprintf(os.Stderr, "[webdav] 目录列表失败，降级逐级解析 %s: %v\n", fs.abs(name), e)
 			return fs.client.GetByPath(fs.abs(name))
 		}
 		var found cloud189.Object
