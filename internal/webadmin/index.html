@@ -263,12 +263,12 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
       <div class="card" id="loginCard" hidden>
         <div class="card-head">
           <h2>登录天翼云盘</h2>
-          <span class="hint">扫码最快，也可用账号密码或 Token</span>
+          <span class="hint">扫码最快，也可用账号密码或短信</span>
         </div>
         <div class="seg" id="loginMethods">
           <button class="seg-btn active" data-method="qr">扫码登录</button>
           <button class="seg-btn" data-method="pwd">账号密码</button>
-          <button class="seg-btn" data-method="token">Token 导入</button>
+          <button class="seg-btn" data-method="sms">短信登录</button>
         </div>
         <div class="method" id="method-qr">
           <div class="qr-wrap">
@@ -285,11 +285,29 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
           <label>密码<input id="pwdPass" type="password" autocomplete="current-password" placeholder="登录密码"></label>
           <label>验证码（可选）<input id="pwdCode" placeholder="需要时填写"></label>
           <div class="row"><button class="btn" type="submit" id="btnPwd">登录</button></div>
+          <div id="devLockBox" hidden style="margin-top:14px;border-top:1px dashed var(--line);padding-top:12px">
+            <p class="hint" id="devLockHint" style="margin:0 0 10px"></p>
+            <div id="devLockSmsArea">
+              <label>短信验证码<div style="display:flex;gap:8px;margin-top:6px">
+                <input id="devLockCode" inputmode="numeric" placeholder="短信验证码" style="margin-top:0;flex:1">
+                <button class="btn ghost sm" type="button" id="btnDevLockSend" style="white-space:nowrap">获取验证码</button>
+              </div></label>
+              <div class="row"><button class="btn sm" type="button" id="btnDevLockSubmit">提交验证</button></div>
+            </div>
+            <div id="devLockPwdArea" hidden>
+              <label>确认登录密码<input id="devLockPass" type="password" placeholder="再次输入登录密码完成设备验证"></label>
+              <div class="row"><button class="btn sm" type="button" id="btnDevLockPwdSubmit">确认并登录</button></div>
+            </div>
+          </div>
         </form>
-        <form class="method" id="method-token" hidden>
-          <label>accessToken<input id="tokAccess" placeholder="粘贴 accessToken"></label>
-          <label>refreshToken（可选）<input id="tokRefresh" placeholder="粘贴 refreshToken"></label>
-          <div class="row"><button class="btn" type="submit" id="btnToken">导入</button></div>
+        <form class="method" id="method-sms" hidden>
+          <label>手机号<input id="smsPhone" inputmode="numeric" autocomplete="tel" placeholder="仅支持天翼云盘绑定的 11 位手机号"></label>
+          <label>短信验证码<div style="display:flex;gap:8px;margin-top:6px">
+            <input id="smsCode" inputmode="numeric" placeholder="短信验证码" style="margin-top:0;flex:1">
+            <button class="btn ghost sm" type="button" id="btnSmsSend" style="white-space:nowrap">获取验证码</button>
+          </div></label>
+          <p class="hint" style="margin:0 0 4px">未注册的手机号将自动创建天翼账号；发送验证码前可能需要完成滑块图形验证。</p>
+          <div class="row"><button class="btn" type="submit" id="btnSmsLogin">登录</button></div>
         </form>
         <div class="notice" id="loginMsg" hidden></div>
       </div>
@@ -501,6 +519,32 @@ td .err{color:var(--danger);text-align:center;padding:24px 0}
 </div>
 
 <div class="toast" id="toast"></div>
+
+<!-- 滑块图形验证码弹窗 -->
+<div class="modal" id="captchaModal" hidden>
+  <div class="modal-box" style="width:min(400px,100%)">
+    <div class="modal-head"><h3 id="captchaTitle">安全验证</h3><button class="icon-btn" id="captchaClose" type="button">×</button></div>
+    <div class="modal-body">
+      <p class="hint" id="captchaHint" style="margin:0 0 10px">请完成滑块拼图验证后继续</p>
+      <div id="captchaStage" style="position:relative;width:310px;margin:0 auto;user-select:none;-webkit-user-select:none;touch-action:none">
+        <img id="captchaBg" alt="验证码背景" draggable="false" style="width:310px;display:block;border-radius:8px;pointer-events:none;-webkit-user-drag:none">
+        <img id="captchaPiece" alt="" draggable="false" style="position:absolute;left:0;top:0;width:310px;display:none;pointer-events:none;-webkit-user-drag:none">
+        <div id="captchaTrack" style="margin-top:8px;height:38px;border:1px solid #e6ebf3;border-radius:9px;position:relative;background:#f8fafc">
+          <div id="captchaHandle" style="position:absolute;left:0;top:0;width:44px;height:100%;background:var(--brand);color:#fff;display:flex;align-items:center;justify-content:center;border-radius:9px;cursor:grab;font-size:16px">→</div>
+          <span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:#7a8798;pointer-events:none">按住滑块拖动到缺口位置</span>
+        </div>
+      </div>
+      <p class="hint err center" id="captchaErr" style="margin-top:10px"></p>
+    </div>
+    <div class="modal-foot">
+      <span class="hint" id="captchaState" style="margin:0"></span>
+      <div>
+        <button class="btn ghost sm" id="captchaRefresh" type="button">刷新</button>
+        <button class="btn sm" id="captchaDone" type="button" disabled>验证</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!--APP_JS-->
 </body>

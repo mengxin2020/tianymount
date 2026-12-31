@@ -101,9 +101,8 @@ func (a *Admin) apiList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) apiMkdir(w http.ResponseWriter, r *http.Request) {
-	cl := a.clientFor(r)
-	if err := a.checkWritable(); err != nil {
-		respondErr(w, http.StatusForbidden, err)
+	cl, ok := a.writableClient(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -131,9 +130,8 @@ func (a *Admin) apiMkdir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) apiRename(w http.ResponseWriter, r *http.Request) {
-	cl := a.clientFor(r)
-	if err := a.checkWritable(); err != nil {
-		respondErr(w, http.StatusForbidden, err)
+	cl, ok := a.writableClient(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -166,9 +164,8 @@ func (a *Admin) apiRename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) apiDelete(w http.ResponseWriter, r *http.Request) {
-	cl := a.clientFor(r)
-	if err := a.checkWritable(); err != nil {
-		respondErr(w, http.StatusForbidden, err)
+	cl, ok := a.writableClient(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -216,9 +213,8 @@ func (a *Admin) apiCopy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) batchTransfer(w http.ResponseWriter, r *http.Request, copyOp bool) {
-	cl := a.clientFor(r)
-	if err := a.checkWritable(); err != nil {
-		respondErr(w, http.StatusForbidden, err)
+	cl, ok := a.writableClient(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -562,6 +558,16 @@ func (a *Admin) checkWritable() error {
 		return errors.New("目录为只读，已禁止写入操作")
 	}
 	return nil
+}
+
+// writableClient 返回请求对应云空间的客户端；只读保护命中时直接回 403 并返回 false
+func (a *Admin) writableClient(w http.ResponseWriter, r *http.Request) (*cloud189.Client, bool) {
+	cl := a.clientFor(r)
+	if err := a.checkWritable(); err != nil {
+		respondErr(w, http.StatusForbidden, err)
+		return nil, false
+	}
+	return cl, true
 }
 
 // checkFilePath 锁定模式下限制所有文件操作都在指定目录内

@@ -19,10 +19,6 @@ const (
 	Version     = "7.2.4.0"
 	AccountType = "02"
 
-	WebURL    = "https://cloud.189.cn"
-	AuthURL   = "https://open.e.189.cn"
-	UploadURL = "https://upload.cloud.189.cn"
-
 	ReturnURL = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html"
 	PC        = "TELEPC"
 	ChannelID = "web_cloud.189.cn"
@@ -31,8 +27,13 @@ const (
 	UserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-// APIURL 为变量而非常量，便于测试用本地 httptest 服务替换。
-var APIURL = "https://api.cloud.189.cn"
+// WebURL/AuthURL/UploadURL/APIURL 为变量而非常量，便于测试用本地 httptest 服务替换。
+var (
+	WebURL    = "https://cloud.189.cn"
+	AuthURL   = "https://open.e.189.cn"
+	UploadURL = "https://upload.cloud.189.cn"
+	APIURL    = "https://api.cloud.189.cn"
+)
 
 // Config 持久化到 disk 的配置
 type Config struct {

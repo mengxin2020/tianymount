@@ -166,11 +166,18 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 	a.cancelQRFlow()
 	a.mu.Unlock()
 	if err := a.client.PasswordLogin(req.Username, req.Password, strings.TrimSpace(req.VCode)); err != nil {
+		var lockErr *cloud189.DeviceLockError
+		if errors.As(err, &lockErr) {
+			// 设备锁二次验证是正常流程分支：不记失败、不置错误状态
+			respondLoginPasswordResult(w, err)
+			return
+		}
+		if errors.Is(err, cloud189.ErrCaptchaRequired) {
+			respondLoginPasswordResult(w, err)
+			return
+		}
 		a.recordLoginFailure(limitKey)
-		a.mu.Lock()
-		a.status = "error"
-		a.errMsg = err.Error()
-		a.mu.Unlock()
+		a.setLoginError(err)
 		respondErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -181,34 +188,6 @@ func (a *Admin) apiLoginPassword(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	a.ResetSpaceClients()
 	respondOK(w, map[string]interface{}{"msg": "登录成功"})
-}
-
-func (a *Admin) apiLoginToken(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		respondErr(w, http.StatusBadRequest, err)
-		return
-	}
-	a.mu.Lock()
-	a.cancelQRFlow()
-	a.mu.Unlock()
-	if err := a.client.SetTokens(req.AccessToken, req.RefreshToken); err != nil {
-		a.mu.Lock()
-		a.status = "error"
-		a.errMsg = err.Error()
-		a.mu.Unlock()
-		respondErr(w, http.StatusBadRequest, err)
-		return
-	}
-	a.mu.Lock()
-	a.status = "success"
-	a.errMsg = ""
-	a.mu.Unlock()
-	a.ResetSpaceClients()
-	respondOK(w, map[string]interface{}{"msg": "Token 导入成功"})
 }
 
 func (a *Admin) apiLogout(w http.ResponseWriter, r *http.Request) {

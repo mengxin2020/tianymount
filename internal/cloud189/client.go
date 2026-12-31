@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -50,6 +51,54 @@ type Client struct {
 
 	// loginEpoch 防止旧的登录流程在换账号后写回 token
 	loginEpoch uint64
+
+	// pending 在途交互式登录状态（短信登录/设备锁二次验证），由 mu 保护
+	pending *pendingLoginState
+
+	// loginHTTP 登录链路专用 HTTP 客户端（独立 CookieJar），由 mu 保护。
+	// 与共享 client 隔离的原因：登录成功后服务端会话 Cookie 会残留在 jar 里，
+	// 下一次登录（即使本地 token 已退出）时统一登录入口会因会话 Cookie
+	// 直接走 SSO 短路跳回 returnUrl，不下发 lt/reqId（NAS 实测复现）。
+	// 每次登录尝试都新建 jar，等价于浏览器无痕窗口；登录完成后废弃，
+	// 不影响共享 client 的 API 会话。
+	loginHTTP *resty.Client
+
+	// captchaMu 保护滑块验证码会话，与 mu 分离避免互相阻塞
+	captchaMu sync.Mutex
+	captcha   captchaState
+}
+
+// loginClient 返回当前登录链路客户端（登录流程各步骤共享同一 CookieJar）。
+// 派生客户端（ForSpace）不参与登录流程，nil 时回退共享 client 兜底。
+func (c *Client) loginClient() *resty.Client {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.loginHTTP == nil {
+		return c.client
+	}
+	return c.loginHTTP
+}
+
+// newLoginClient 创建登录链路专用客户端：全新 CookieJar + 与共享 client
+// 相同的基础请求头。存在历史 DEVICEID 时写入新 jar（受信设备可跳过设备锁）。
+func (c *Client) newLoginClient() *resty.Client {
+	jar, _ := cookiejar.New(nil)
+	lc := resty.New().
+		SetCookieJar(jar).
+		SetHeader("User-Agent", UserAgent).
+		SetHeader("Accept", "application/json;charset=UTF-8").
+		SetHeader("Referer", WebURL).
+		SetTimeout(60 * time.Second)
+	cfg := c.Config()
+	if cfg.DeviceID != "" {
+		if u, err := url.Parse(AuthURL); err == nil {
+			jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
+		}
+	}
+	c.mu.Lock()
+	c.loginHTTP = lc
+	c.mu.Unlock()
+	return lc
 }
 
 // newLoginEpoch 开启一次新的登录流程，返回当前代次
@@ -93,7 +142,10 @@ func (c *Client) applyTokenIfEpoch(e uint64, token TokenInfo) bool {
 
 // InvalidatePendingLogins 废弃所有在途登录流程，使它们取回 session 后不会写回 token。
 // 退出登录/刷新状态时调用，避免旧二维码把账号重新登录回来。
-func (c *Client) InvalidatePendingLogins() { c.newLoginEpoch() }
+func (c *Client) InvalidatePendingLogins() {
+	c.newLoginEpoch()
+	c.clearPending()
+}
 
 type downloadLink struct {
 	url string
@@ -129,10 +181,11 @@ func newStreamClient(jar http.CookieJar) *http.Client {
 }
 
 type BaseLoginParam struct {
-	Lt      string
-	ReqId   string
-	Referer string
-	ParamId string
+	Lt         string
+	ReqId      string
+	Referer    string
+	ParamId    string
+	MailSuffix string // appConf 下发的邮箱后缀，loginSubmit 表单需要
 }
 
 func New(cfg *Config) (*Client, error) {
@@ -459,31 +512,6 @@ func (c *Client) SessionInfo() SessionInfo {
 		info.LoggedIn = c.token.AccessToken != "" && c.token.SessionKey != ""
 	}
 	return info
-}
-
-// SetTokens 手动导入 accessToken / refreshToken
-func (c *Client) SetTokens(accessToken, refreshToken string) error {
-	accessToken = strings.TrimSpace(accessToken)
-	refreshToken = strings.TrimSpace(refreshToken)
-	if accessToken == "" && refreshToken == "" {
-		return errors.New("请填写 accessToken 或 refreshToken")
-	}
-	c.newLoginEpoch() // Token 导入也是一次登录，旧的扫码结果必须作废
-	c.applyToken(TokenInfo{AccessToken: accessToken, RefreshToken: refreshToken})
-	if err := c.updateConfig(func(cfg *Config) {
-		cfg.AccessToken, cfg.RefreshToken = accessToken, refreshToken
-	}); err != nil {
-		return err
-	}
-	if accessToken != "" {
-		if err := c.RefreshSession(); err == nil {
-			return nil
-		}
-	}
-	if refreshToken != "" {
-		return c.RefreshToken()
-	}
-	return errors.New("accessToken 无效")
 }
 
 // Logout 清除本地登录态（不影响云端其他设备）
@@ -987,7 +1015,7 @@ func (c *Client) postForm(rawURL string, form map[string]string, result interfac
 func (c *Client) getSessionByRedirectURL(redirectURL string, epoch uint64) error {
 	var token TokenInfo
 	var erron RespErr
-	_, err := c.client.R().
+	_, err := c.loginClient().R().
 		SetResult(&token).SetError(&erron).
 		SetQueryParams(clientSuffix()).
 		SetQueryParams(map[string]string{"returnType": "JSON"}).
@@ -1012,33 +1040,70 @@ func (c *Client) getSessionByRedirectURL(redirectURL string, epoch uint64) error
 
 // ---- 初始化登录参数 ----
 
-func (c *Client) initBaseParams() (*BaseLoginParam, error) {
-	// 不替换共享 client 的 CookieJar：ForSpace 派生的客户端共用同一个 resty client，
-	// 在请求进行中替换 http.Client.Jar 会构成数据竞争。直接在已有 jar 上补 DEVICEID cookie。
-	cfg := c.Config()
-	if cfg.DeviceID != "" {
-		if jar := c.client.GetClient().Jar; jar != nil {
-			u, _ := url.Parse(AuthURL)
-			jar.SetCookies(u, []*http.Cookie{{Name: "DEVICEID", Value: cfg.DeviceID, Domain: "e.189.cn", Path: "/"}})
+// 登录页 HTML 中内嵌的 lt/reqId（部分网络环境下 302 链会停在无参数的中间页，
+// 此时只能从页面内容提取；alist 驱动即采用此方式）
+var (
+	ltHTMLRE    = regexp.MustCompile(`lt\s*=\s*"([A-Za-z0-9_\-]+)"`)
+	reqIDHTMLRE = regexp.MustCompile(`reqId\s*=\s*"([A-Za-z0-9_\-]+)"`)
+)
+
+// extractLoginParams 依次从最终 URL query 与响应 HTML 中提取 lt/reqId
+func extractLoginParams(finalURL *url.URL, body []byte) (lt, reqID string) {
+	q := finalURL.Query()
+	lt, reqID = q.Get("lt"), q.Get("reqId")
+	if lt == "" {
+		if m := ltHTMLRE.FindSubmatch(body); m != nil {
+			lt = string(m[1])
 		}
 	}
+	if reqID == "" {
+		if m := reqIDHTMLRE.FindSubmatch(body); m != nil {
+			reqID = string(m[1])
+		}
+	}
+	return lt, reqID
+}
 
-	res, err := c.client.R().
+// initBaseParams 初始化登录会话参数（lt/reqId/paramId）。
+// 统一登录入口在个别网络环境/风控状态下可能落在无参数中间页，
+// 先走主入口，失败自动换备用入口重试一次。
+func (c *Client) initBaseParams() (*BaseLoginParam, error) {
+	param, err := c.initBaseParamsEntry(WebURL + "/api/portal/unifyLoginForPC.action")
+	if err == nil {
+		return param, nil
+	}
+	// 备用入口：loginUrl.action（旧版网页登录链路，重定向后同样携带 lt/reqId）
+	retryURL := WebURL + "/api/portal/loginUrl.action?redirectURL=" + url.QueryEscape(ReturnURL)
+	param, retryErr := c.initBaseParamsEntry(retryURL)
+	if retryErr == nil {
+		return param, nil
+	}
+	return nil, fmt.Errorf("初始化登录会话失败: %v；备用入口重试仍失败: %v", err, retryErr)
+}
+
+// initBaseParamsEntry 打开登录入口并完成 appConf 拉取。
+// 每次登录尝试都新建独立的登录 CookieJar（见 loginHTTP 注释），
+// 本入口及其后的全部登录请求都使用该隔离容器。
+func (c *Client) initBaseParamsEntry(entry string) (*BaseLoginParam, error) {
+	lc := c.newLoginClient()
+	res, err := lc.R().
 		SetQueryParams(map[string]string{
 			"appId":      AppID,
 			"clientType": ClientType,
 			"returnURL":  ReturnURL,
 			"timeStamp":  fmt.Sprint(timestamp()),
 		}).
-		Get(WebURL + "/api/portal/unifyLoginForPC.action")
+		Get(entry)
 	if err != nil {
 		return nil, err
 	}
 	finalURL := res.RawResponse.Request.URL
-	q := finalURL.Query()
-	lt, reqID := q.Get("lt"), q.Get("reqId")
+	lt, reqID := extractLoginParams(finalURL, res.Body())
 	if lt == "" || reqID == "" {
-		return nil, errors.New("login page does not contain lt/reqId; the 189 login page may have changed")
+		// 错误信息带上最终落地页与响应片段，便于在 NAS 上远端定位
+		// （风控页/已登录短路/入口变更三种情况的落地页特征完全不同）。
+		return nil, fmt.Errorf("login page does not contain lt/reqId (final=%s, body=%s)",
+			oneLineBody([]byte(finalURL.String())), oneLineBody(res.Body()))
 	}
 	param := &BaseLoginParam{Lt: lt, ReqId: reqID, Referer: finalURL.String()}
 
@@ -1046,10 +1111,11 @@ func (c *Client) initBaseParams() (*BaseLoginParam, error) {
 		Result interface{} `json:"result"`
 		Msg    string      `json:"msg"`
 		Data   struct {
-			ParamId string `json:"paramId"`
+			ParamId    string `json:"paramId"`
+			MailSuffix string `json:"mailSuffix"`
 		} `json:"data"`
 	}
-	_, err = c.client.R().
+	_, err = lc.R().
 		SetHeaders(c.loginHeaders(*param)).
 		SetFormData(map[string]string{"version": "2.0", "appKey": AppID}).
 		SetResult(&appConf).
@@ -1061,6 +1127,7 @@ func (c *Client) initBaseParams() (*BaseLoginParam, error) {
 		return nil, fmt.Errorf("failed to get paramId: %s", appConf.Msg)
 	}
 	param.ParamId = appConf.Data.ParamId
+	param.MailSuffix = appConf.Data.MailSuffix
 	return param, nil
 }
 
@@ -1093,7 +1160,7 @@ func (c *Client) QRLoginWithContext(ctx context.Context, onQRCode func(qrContent
 	var qr qrParam
 	// 官方登录页与参考实现都用 GET + query 传 appId，并带 lt/reqId 请求头；
 	// 之前用 POST FormData 在部分网络环境下服务端不返回 uuid。
-	res, err := c.client.R().
+	res, err := c.loginClient().R().
 		SetHeaders(c.loginHeaders(*param)).
 		SetQueryParam("appId", AppID).
 		Get(AuthURL + "/api/logbox/oauth2/getUUID.do")
@@ -1173,7 +1240,7 @@ type qrParam struct {
 func (c *Client) checkQRCodeState(param *BaseLoginParam, qr qrParam) (*qrState, error) {
 	now := time.Now()
 	var state qrState
-	res, err := c.client.R().
+	res, err := c.loginClient().R().
 		SetHeaders(c.loginHeaders(*param)).
 		ForceContentType("application/json;charset=UTF-8").
 		SetFormData(map[string]string{
@@ -1206,65 +1273,38 @@ func (c *Client) checkQRCodeState(param *BaseLoginParam, qr qrParam) (*qrState, 
 	return &state, nil
 }
 
-// PasswordLogin 账号密码登录
+// PasswordLogin 账号密码登录。
+// 触发设备锁时返回 *DeviceLockError，先完成短信/密码二次验证（DeviceLock* 系列）；
+// 需要图形验证码时返回 ErrCaptchaRequired，先完成 CaptchaChallenge/CaptchaVerify 再重试。
 func (c *Client) PasswordLogin(username, password, vcode string) error {
+	username = strings.TrimSpace(username)
 	epoch := c.newLoginEpoch()
 	param, err := c.initBaseParams()
 	if err != nil {
 		return err
 	}
-	var enc struct {
-		Result int `json:"result"`
-		Data   struct {
-			Pre    string `json:"pre"`
-			PubKey string `json:"pubKey"`
-		} `json:"data"`
-	}
-	_, err = c.client.R().SetResult(&enc).
-		SetFormData(map[string]string{"appId": AppID}).
-		Post(AuthURL + "/api/logbox/config/encryptConf.do")
+	pre, pubKey, err := c.fetchEncryptConf()
 	if err != nil {
 		return err
 	}
-	if enc.Result != 0 || enc.Data.PubKey == "" {
-		return errors.New("failed to get encryption config")
-	}
-	pubKey := "-----BEGIN PUBLIC KEY-----\n" + enc.Data.PubKey + "\n-----END PUBLIC KEY-----"
-	encUser := enc.Data.Pre + rsaEncrypt(pubKey, username)
-	encPass := enc.Data.Pre + rsaEncrypt(pubKey, password)
+	p := &pendingLoginState{epoch: epoch, param: param, pre: pre, pubKey: pubKey, lockUsername: username}
+	c.setPending(p)
 
-	var loginResp struct {
-		Result int    `json:"result"`
-		Msg    string `json:"msg"`
-		ToUrl  string `json:"toUrl"`
-	}
-	_, err = c.client.R().SetResult(&loginResp).
-		SetHeaders(c.loginHeaders(*param)).
-		SetFormData(map[string]string{
-			"version": "v2.0", "apToken": "", "appKey": AppID, "pageKey": "normal",
-			"accountType": AccountType, "userName": encUser, "epd": encPass,
-			"validateCode": vcode, "returnUrl": ReturnURL, "dynamicCheck": "FALSE",
-			"clientType": ClientType, "cb_SaveName": "1", "isOauth2": "false",
-			"state": "", "paramId": param.ParamId,
-		}).
-		Post(AuthURL + "/api/logbox/oauth2/loginSubmit.do")
+	resp, err := c.loginSubmitPassword(p,
+		encryptLoginField(pre, pubKey, username),
+		encryptLoginField(pre, pubKey, password), vcode)
 	if err != nil {
 		return err
 	}
-	if loginResp.Result != 0 {
-		return fmt.Errorf("login failed: %s", loginResp.Msg)
-	}
-	if loginResp.ToUrl == "" {
-		return errors.New("login failed: no toUrl")
+	if err := c.handleLoginResult(p, resp, username, "login failed"); err != nil {
+		return err
 	}
 	// 密码只用于换取 token，不持久化；token 失效后提示用户重新登录。
 	c.mu.Lock()
-	c.cfg.LoginType = "password"
 	c.cfg.Username = ""
 	c.cfg.Password = ""
-	_ = c.cfg.Save()
 	c.mu.Unlock()
-	return c.getSessionByRedirectURL(loginResp.ToUrl, epoch)
+	return c.finishLogin(epoch, resp.ToUrl, "password")
 }
 
 // ensureLogin 若未登录则根据配置触发登录

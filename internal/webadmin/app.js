@@ -226,9 +226,10 @@
   $$('.seg-btn').forEach(function (b) {
     b.addEventListener('click', function () {
       $$('.seg-btn').forEach(function (x) { x.classList.toggle('active', x === b); });
-      ['qr', 'pwd', 'token'].forEach(function (m) {
+      ['qr', 'pwd', 'sms'].forEach(function (m) {
         $('#method-' + m).hidden = m !== b.dataset.method;
       });
+      $('#devLockBox').hidden = true;
       showLoginMsg('');
     });
   });
@@ -246,6 +247,10 @@
 
   $('#method-pwd').addEventListener('submit', function (ev) {
     ev.preventDefault();
+    submitPasswordLogin();
+  });
+
+  function submitPasswordLogin() {
     var btn = $('#btnPwd');
     btn.disabled = true;
     showLoginMsg('');
@@ -254,6 +259,68 @@
       password: $('#pwdPass').value,
       vcode: $('#pwdCode').value
     }).then(function (d) {
+      if (d && d.device_lock) { showDevLock(d.device_lock); return; }
+      if (d && d.need_captcha) {
+        showLoginMsg('需要先完成图形验证码', true);
+        openCaptcha(function () { submitPasswordLogin(); });
+        return;
+      }
+      showLoginMsg(d.msg || '登录成功');
+      state.quotaAt = 0;
+      loadStatus();
+      toast('登录成功');
+    }).catch(function (e) {
+      showLoginMsg(e.message, true);
+    }).then(function () { btn.disabled = false; });
+  }
+
+  // ---- 设备锁二次验证 ----
+  function showDevLock(lock) {
+    var box = $('#devLockBox');
+    box.hidden = false;
+    var isSms = lock.type !== 'password';
+    $('#devLockSmsArea').hidden = !isSms;
+    $('#devLockPwdArea').hidden = isSms;
+    $('#devLockHint').textContent = isSms
+      ? '为保障账号安全，已触发设备锁验证：请验证绑定手机（' + (lock.show_name || '绑定手机号') + '）的短信后继续登录。'
+      : '为保障账号安全，当前设备需要密码二次验证：请重新输入登录密码确认。';
+    showLoginMsg('', false);
+  }
+
+  function bindCountdown(btn, sec) {
+    var left = sec;
+    btn.disabled = true;
+    var label = btn.textContent;
+    var timer = setInterval(function () {
+      left--;
+      if (left <= 0) {
+        clearInterval(timer);
+        btn.disabled = false;
+        btn.textContent = label;
+      } else {
+        btn.textContent = label.slice(0, 5) + '(' + left + 's)';
+      }
+    }, 1000);
+    btn.textContent = label.slice(0, 5) + '(' + left + 's)';
+  }
+
+  $('#btnDevLockSend').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true;
+    post('/_admin/api/devicelock/sms/send').then(function (d) {
+      toast(d.msg || '验证码已发送');
+      bindCountdown(btn, 60);
+    }).catch(function (e) {
+      toast(e.message, true);
+      btn.disabled = false;
+    });
+  });
+
+  $('#btnDevLockSubmit').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true;
+    post('/_admin/api/devicelock/sms/submit', { code: $('#devLockCode').value }).then(function (d) {
+      $('#devLockBox').hidden = true;
       showLoginMsg(d.msg || '登录成功');
       state.quotaAt = 0;
       loadStatus();
@@ -263,23 +330,245 @@
     }).then(function () { btn.disabled = false; });
   });
 
-  $('#method-token').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var btn = $('#btnToken');
+  $('#btnDevLockPwdSubmit').addEventListener('click', function () {
+    var btn = this;
     btn.disabled = true;
-    showLoginMsg('');
-    post('/_admin/api/login/token', {
-      access_token: $('#tokAccess').value,
-      refresh_token: $('#tokRefresh').value
-    }).then(function (d) {
-      showLoginMsg(d.msg || '导入成功');
+    post('/_admin/api/devicelock/password', { password: $('#devLockPass').value }).then(function (d) {
+      $('#devLockBox').hidden = true;
+      showLoginMsg(d.msg || '登录成功');
       state.quotaAt = 0;
       loadStatus();
-      toast('Token 导入成功');
+      toast('登录成功');
     }).catch(function (e) {
       showLoginMsg(e.message, true);
     }).then(function () { btn.disabled = false; });
   });
+
+  // ---- 短信登录 ----
+  // 发送短信完整流程：prepare（判定是否需要滑块验证）→ 需要则先过验证码 → send
+  function sendSmsCode(phone, btn) {
+    return post('/_admin/api/login/sms/prepare', { phone: phone }).then(function (d) {
+      if (d && d.need_captcha) {
+        openCaptcha(function () { return doSmsSend(phone, btn); }, function () { btn.disabled = false; });
+        return;
+      }
+      return doSmsSend(phone, btn);
+    });
+  }
+
+  function doSmsSend(phone, btn) {
+    return post('/_admin/api/login/sms/send', { phone: phone }).then(function (d) {
+      if (d && d.need_captcha) {
+        openCaptcha(function () { return doSmsSend(phone, btn); }, function () { btn.disabled = false; });
+        return;
+      }
+      toast(d.msg || '验证码已发送，请查收短信');
+      bindCountdown(btn, 60);
+    }).catch(function (e) {
+      if (e && /图形验证码/.test(e.message)) {
+        openCaptcha(function () { return doSmsSend(phone, btn); }, function () { btn.disabled = false; });
+        return;
+      }
+      showLoginMsg(e.message, true);
+      btn.disabled = false;
+    });
+  }
+
+  $('#btnSmsSend').addEventListener('click', function () {
+    var btn = this;
+    var phone = $('#smsPhone').value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      showLoginMsg('请输入正确的 11 位手机号', true);
+      return;
+    }
+    btn.disabled = true;
+    showLoginMsg('');
+    sendSmsCode(phone, btn).catch(function (e) {
+      showLoginMsg(e.message, true);
+      btn.disabled = false;
+    });
+  });
+
+  $('#method-sms').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = $('#btnSmsLogin');
+    var phone = $('#smsPhone').value.trim();
+    var code = $('#smsCode').value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone)) { showLoginMsg('请输入正确的 11 位手机号', true); return; }
+    if (!code) { showLoginMsg('请输入短信验证码', true); return; }
+    btn.disabled = true;
+    showLoginMsg('');
+    post('/_admin/api/login/sms/submit', { phone: phone, code: code }).then(function (d) {
+      showLoginMsg(d.msg || '登录成功');
+      state.quotaAt = 0;
+      loadStatus();
+      toast('登录成功');
+    }).catch(function (e) {
+      showLoginMsg(e.message, true);
+    }).then(function () { btn.disabled = false; });
+  });
+
+  // ---- 滑块图形验证码弹窗 ----
+  var captchaCB = null;     // 验证成功后的回调
+  var captchaCancel = null; // 用户关闭弹窗未完成验证时的回调（如恢复按钮状态）
+  var cap = { type: 1, tracking: false, startX: 0, curX: 0, curY: 0, startAt: 0, lastSampleAt: 0, lastX: 0, moved: 0, samples: [], taps: [] };
+
+  function openCaptcha(onVerified, onCancel) {
+    captchaCB = onVerified || null;
+    captchaCancel = onCancel || null;
+    $('#captchaModal').hidden = false;
+    $('#captchaErr').textContent = '';
+    loadCaptcha();
+  }
+
+  // success=true 表示验证已通过（不触发取消回调）
+  function closeCaptcha(success) {
+    $('#captchaModal').hidden = true;
+    if (!success && captchaCancel) captchaCancel();
+    captchaCB = null;
+    captchaCancel = null;
+  }
+
+  function loadCaptcha() {
+    $('#captchaState').textContent = '正在加载验证码…';
+    $('#captchaDone').disabled = true;
+    cap.curX = 0;
+    cap.curY = 0;
+    api('/_admin/api/login/captcha').then(function (ch) {
+      cap.type = ch.type || 1;
+      cap.samples = [];
+      cap.taps = [];
+      cap.moved = 0;
+      cap.lastX = 0;
+      movePiece(0);
+      $('#captchaBg').src = ch.bg;
+      $('#captchaHint').textContent = ch.instruction || (cap.type === 1 ? '向右拖动滑块，完成拼图' : '请按顺序点击图中文字');
+      var piece = $('#captchaPiece');
+      if (cap.type === 1 && ch.piece) {
+        piece.src = ch.piece;
+        piece.style.display = 'block';
+        piece.style.left = '0px';
+      } else {
+        piece.style.display = 'none';
+      }
+      $('#captchaState').textContent = '';
+    }).catch(function (e) {
+      $('#captchaState').textContent = '加载失败：' + e.message;
+    });
+  }
+
+  function stagePoint(ev) {
+    var rect = $('#captchaBg').getBoundingClientRect();
+    var scale = rect.width ? rect.width / 310 : 1;
+    return {
+      x: Math.max(0, Math.min(310, (ev.clientX - rect.left) / scale)),
+      y: Math.max(0, Math.min(1000, (ev.clientY - rect.top) / scale))
+    };
+  }
+
+  var stage = $('#captchaStage');
+  // 原生图片拖拽会抢占指针事件（拖了没反应的根因）：
+  // 图片已设 pointer-events:none + draggable=false，这里再兜一层 dragstart 拦截
+  stage.addEventListener('dragstart', function (ev) { ev.preventDefault(); });
+
+  // 同步滑块手柄与拼图块位置
+  function movePiece(offset) {
+    $('#captchaPiece').style.left = offset + 'px';
+    var handle = $('#captchaHandle');
+    var maxLeft = Math.max(0, 310 - handle.offsetWidth);
+    handle.style.left = Math.min(offset, maxLeft) + 'px';
+  }
+
+  stage.addEventListener('pointerdown', function (ev) {
+    if (cap.type === 2) {
+      // 文字点选：每次点击记录一个坐标，点满 3 个自动提交
+      var p = stagePoint(ev);
+      cap.taps.push(p);
+      if (cap.taps.length >= 3) finishCaptcha();
+      return;
+    }
+    ev.preventDefault();
+    cap.tracking = true;
+    var p2 = stagePoint(ev);
+    cap.startX = p2.x;
+    cap.curX = p2.x;
+    cap.curY = p2.y;
+    cap.startAt = Date.now();
+    cap.lastSampleAt = cap.startAt;
+    cap.lastX = p2.x;
+    cap.moved = 0;
+    cap.samples = [];
+    try { stage.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+  });
+  stage.addEventListener('pointermove', function (ev) {
+    if (!cap.tracking) return;
+    ev.preventDefault();
+    var p = stagePoint(ev);
+    // 拼图块初始在左侧，位移量 = 指针相对按下点的横移，即块的新横坐标
+    var offset = Math.max(0, Math.min(310, p.x - cap.startX));
+    cap.curX = offset;
+    cap.curY = p.y;
+    cap.moved = Math.max(cap.moved, offset);
+    movePiece(offset);
+    var now = Date.now();
+    if (now - cap.lastSampleAt >= 60 && cap.samples.length < 50) {
+      var dx = p.x - cap.lastX;
+      cap.samples.push({
+        pointDiff: Math.round(Math.abs(dx) * 100) / 100,
+        timeDiff: now - cap.lastSampleAt
+      });
+      cap.lastSampleAt = now;
+      cap.lastX = p.x;
+    }
+  });
+  stage.addEventListener('pointerup', function (ev) {
+    if (!cap.tracking) return;
+    ev.preventDefault();
+    cap.tracking = false;
+    finishCaptcha();
+  });
+  stage.addEventListener('pointercancel', function () { cap.tracking = false; });
+
+  function buildProof() {
+    return {
+      points: cap.type === 1 ? [{ x: Math.round(cap.curX * 100) / 100, y: Math.round(cap.curY * 100) / 100 }] : cap.taps,
+      rates: cap.samples,
+      drag_time: Math.max(0, Date.now() - cap.startAt)
+    };
+  }
+
+  function finishCaptcha() {
+    // 未发生真实拖拽时不提交空轨迹：服务端只会回"参数错误"，
+    // 刷新拼图并提示用户正确操作
+    if (cap.type === 1 && (!cap.moved || cap.moved < 8)) {
+      $('#captchaErr').textContent = '请按住下方滑块向右拖动，使拼图块对准缺口';
+      loadCaptcha();
+      return;
+    }
+    var proof = buildProof();
+    if (!proof.points.length) return;
+    $('#captchaState').textContent = '正在验证…';
+    post('/_admin/api/login/captcha/check', proof).then(function (d) {
+      toast(d.msg || '验证通过');
+      var cb = captchaCB;
+      closeCaptcha(true);
+      if (cb) { var r = cb(); if (r && r.catch) r.catch(function (e) { toast(e.message, true); }); }
+    }).catch(function (e) {
+      $('#captchaErr').textContent = e.message;
+      $('#captchaState').textContent = '';
+      loadCaptcha();
+    });
+  }
+
+  $('#captchaRefresh').addEventListener('click', function () {
+    $('#captchaErr').textContent = '';
+    loadCaptcha();
+  });
+  $('#captchaClose').addEventListener('click', function () { closeCaptcha(false); });
+  $('#captchaModal').addEventListener('click', function (ev) {
+    if (ev.target === $('#captchaModal')) closeCaptcha(false);
+  });
+  $('#captchaDone').addEventListener('click', finishCaptcha);
 
   $('#btnRefresh').addEventListener('click', function () {
     post('/_admin/api/refresh').then(function (d) { toast(d.msg || '状态正常'); loadStatus(); })

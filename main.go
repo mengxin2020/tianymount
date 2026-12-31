@@ -127,7 +127,12 @@ func loginCmd(args []string) {
 	vcode := fs.String("vcode", "", "验证码")
 	_ = fs.Parse(args)
 
-	cfg, _ := cloud189.LoadConfig()
+	cfg, err := cloud189.LoadConfig()
+	if err != nil {
+		// 配置损坏时 cfg 可能为 nil，必须在此拦截，否则登录流程会空指针崩溃
+		fmt.Fprintln(os.Stderr, "读取配置失败:", err)
+		os.Exit(1)
+	}
 	if *username != "" {
 		if *password == "" {
 			fmt.Fprintln(os.Stderr, "使用账号密码登录必须提供 -password")
